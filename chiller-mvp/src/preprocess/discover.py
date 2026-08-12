@@ -1,6 +1,6 @@
-"""§1 目錄掃描與點位識別。
+"""SPEC.md §3.1 目錄掃描與點位識別。
 
-設計原則(§0 原則一):機台名稱、點位清單、時間範圍一律從目錄結構與資料本身推導,
+機台名稱、點位清單、時間範圍一律從目錄結構與資料本身推導，
 不在程式中列舉。本模組不含任何機台名稱、日期或筆數的字面值。
 """
 
@@ -67,7 +67,7 @@ class CompletenessResult:
 def _leaf_dirs_with_csv(raw_dir: Path, csv_glob: str) -> dict[Path, list[Path]]:
     """找出所有「直接含有 CSV」的目錄。
 
-    不假設目錄層數:規格範例是 raw/<機台>/<TagDir>/,實際資料多了一層群組目錄。
+    不假設目錄層數，可同時處理扁平或多一層群組的匯出結構。
     用 rglob 掃到底再依父目錄分組,兩種結構都能吃。
     """
     found: dict[Path, list[Path]] = {}
@@ -123,7 +123,7 @@ def discover(raw_dir: Path, cfg: dict) -> Inventory:
 
 
 def check_completeness(inv: Inventory, cfg: dict) -> CompletenessResult:
-    """§1.2 點位完整性:缺必要點位 → FAIL;缺選配點位 → WARN。"""
+    """點位完整性：缺必要點位 → FAIL；缺選配點位 → WARN。"""
     dcfg = cfg["discovery"]
     req = list(dcfg["required_per_machine"])
     opt = list(dcfg["optional_per_machine"])

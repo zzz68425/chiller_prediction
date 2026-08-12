@@ -1,0 +1,270 @@
+"""現行分析資料契約與 P4 核心方法測試。"""
+
+from __future__ import annotations
+
+import unittest
+from copy import deepcopy
+
+import numpy as np
+import pandas as pd
+
+from src.analysis.basic import corr_matrices, pair_table
+from src.analysis.collinear import collinearity_diagnostics
+from src.analysis.explore import pair_metrics
+from src.analysis.lag import combine_optimal, scan_lags, scan_populations, segment_ids
+from src.analysis.nonlinear import mutual_information_table
+from src.analysis.partial import cross_validate, partial_table
+from src.analysis.prepare import (
+    MACHINE_COL,
+    build_analysis_frame,
+    downsample,
+    validate_analysis_frame,
+)
+from src.analysis.stratify import stratification_summary, stratified_correlations
+from src.analysis.uncertainty import bootstrap_correlations, effective_sample_table
+from src.analysis.verdict import verdict_table
+from src.preprocess.common import InvariantError, Report, load_config
+
+CFG = load_config("config/analysis.yaml")
+VARIABLES = list(CFG["variables"]["primary"])
+
+
+def aligned_frame(periods: int = 12) -> pd.DataFrame:
+    index = pd.date_range("2026-01-01", periods=periods, freq="1min", name="timestamp")
+    frame = pd.DataFrame(index=index)
+    split = periods // 2
+    bases = {
+        "thermal_kw": 100.0,
+        "flow": 50.0,
+        "chst": 6.0,
+        "chrt": 12.0,
+        "cwst": 28.0,
+        "cwrt": 25.0,
+        "h_p": 10.0,
+        "l_p": 4.0,
+    }
+    for machine, active_first in (("UNIT_A", True), ("UNIT_B", False)):
+        running = np.r_[
+            np.full(split, 1.0 if active_first else 0.0),
+            np.full(periods - split, 0.0 if active_first else 2.0),
+        ]
+        frame[f"{machine}.elec_kw"] = running
+        for variable in (v for v in VARIABLES if v not in {"elec_kw", "oa_t"}):
+            frame[f"{machine}.{variable}"] = bases[variable] + np.arange(periods) / 100
+    frame["oa_t"] = 25 + np.arange(periods) / 20
+    return frame
+
+
+class PreparationTests(unittest.TestCase):
+    def test_machine_discovery_and_zero_power_contract(self) -> None:
+        raw = aligned_frame()
+        raw.iloc[0, raw.columns.get_loc("UNIT_A.elec_kw")] = 0.01
+        result = build_analysis_frame(raw, VARIABLES, CFG, Report())
+        self.assertEqual(result.machines, ["UNIT_A", "UNIT_B"])
+        self.assertEqual(len(result.analysis), len(raw))
+        self.assertTrue(result.analysis["elec_kw"].gt(0).all())
+        self.assertEqual(result.analysis[MACHINE_COL].tolist()[:6], ["UNIT_A"] * 6)
+        self.assertEqual(result.analysis[MACHINE_COL].tolist()[6:], ["UNIT_B"] * 6)
+
+    def test_missing_values_are_not_interpolated(self) -> None:
+        raw = aligned_frame()
+        raw.loc[raw.index[2], "UNIT_A.thermal_kw"] = np.nan
+        result = build_analysis_frame(raw, VARIABLES, CFG, Report())
+        self.assertTrue(np.isnan(result.analysis.loc[raw.index[2], "thermal_kw"]))
+
+    def test_structural_sentinel_becomes_missing_without_dropping_row(self) -> None:
+        raw = aligned_frame()
+        raw.loc[raw.index[2], "UNIT_A.flow"] = 1e15
+        result = build_analysis_frame(raw, VARIABLES, CFG, Report())
+        self.assertEqual(len(result.analysis), len(raw))
+        self.assertTrue(np.isnan(result.analysis.loc[raw.index[2], "flow"]))
+        self.assertEqual(result.funnel["structurally_invalid_cells"], 1)
+
+    def test_physical_consistency_is_recorded_not_filtered(self) -> None:
+        raw = aligned_frame()
+        timestamp = raw.index[2]
+        raw.loc[timestamp, "UNIT_A.cwst"] = raw.loc[timestamp, "UNIT_A.cwrt"] - 1
+        result = build_analysis_frame(raw, VARIABLES, CFG, Report())
+        self.assertIn(timestamp, result.analysis.index)
+        self.assertEqual(result.consistency["cw_dt"]["violated"], 1)
+
+    def test_simultaneous_running_aborts(self) -> None:
+        raw = aligned_frame()
+        raw.loc[raw.index[1], "UNIT_B.elec_kw"] = 1.0
+        with self.assertRaises(InvariantError):
+            build_analysis_frame(raw, VARIABLES, CFG, Report())
+
+    def test_persisted_contract_rejects_off_rows(self) -> None:
+        result = build_analysis_frame(aligned_frame(), VARIABLES, CFG, Report())
+        broken = result.analysis.copy()
+        broken.loc[broken.index[0], "elec_kw"] = 0.0
+        with self.assertRaises(InvariantError):
+            validate_analysis_frame(broken, VARIABLES, CFG)
+
+    def test_downsample_keeps_machine_switch_separate(self) -> None:
+        result = build_analysis_frame(aligned_frame(), VARIABLES, CFG, Report())
+        cfg = deepcopy(CFG)
+        cfg["resample"]["min_completeness"] = 0.0
+        five = downsample(result.analysis, "5min", VARIABLES, result.machines, cfg)
+        switch_bucket = result.analysis.index[6].floor("5min")
+        rows = five.data.loc[[switch_bucket]]
+        self.assertEqual(set(rows[MACHINE_COL]), {"UNIT_A", "UNIT_B"})
+        self.assertEqual(len(rows), 2)
+
+
+class LagTests(unittest.TestCase):
+    def test_segment_ids_break_on_timestamp_gap(self) -> None:
+        index = pd.to_datetime(
+            ["2026-01-01 00:00", "2026-01-01 00:01", "2026-01-01 00:03", "2026-01-01 00:04"]
+        )
+        frame = pd.DataFrame({MACHINE_COL: ["A"] * 4}, index=index)
+        segments = segment_ids(frame)
+        self.assertEqual(segments[0], segments[1])
+        self.assertNotEqual(segments[1], segments[2])
+        self.assertEqual(segments[2], segments[3])
+
+    def test_lag_pairs_do_not_cross_gap(self) -> None:
+        index = pd.to_datetime(
+            [
+                "2026-01-01 00:00",
+                "2026-01-01 00:01",
+                "2026-01-01 00:02",
+                "2026-01-01 00:03",
+                "2026-01-01 00:05",
+                "2026-01-01 00:06",
+                "2026-01-01 00:07",
+                "2026-01-01 00:08",
+            ]
+        )
+        frame = pd.DataFrame(
+            {MACHINE_COL: ["A"] * 8, "x": np.arange(8), "y": np.arange(8) ** 2},
+            index=index,
+        )
+        scan = scan_lags(frame, ["x", "y"], 1, center_by_machine=False)
+        lag_one = scan.curves[
+            (scan.curves["var_x"] == "x")
+            & (scan.curves["var_y"] == "y")
+            & (scan.curves["lag_min"] == 1)
+        ].iloc[0]
+        self.assertEqual(int(lag_one["n"]), 6)
+
+    def test_largest_coverage_population_is_data_driven(self) -> None:
+        index = pd.date_range("2026-01-01", periods=15, freq="1min")
+        frame = pd.DataFrame(
+            {
+                MACHINE_COL: ["LONG"] * 10 + ["SHORT"] * 5,
+                "x": np.arange(15, dtype=float),
+                "y": np.arange(15, dtype=float) ** 2,
+            },
+            index=index,
+        )
+        scans = scan_populations(frame, ["x", "y"], 2, ["LONG", "SHORT"])
+        chosen, _, population = combine_optimal(
+            scans, ["LONG", "SHORT"], "largest_coverage", 0.02
+        )
+        self.assertEqual(population, "LONG")
+        self.assertEqual(set(chosen["population"]), {"LONG"})
+
+
+class MethodTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        prepared = build_analysis_frame(aligned_frame(120), VARIABLES, CFG, Report())
+        cls.analysis = prepared.analysis
+        cls.primary = downsample(cls.analysis, "5min", VARIABLES, prepared.machines, CFG).data
+
+    def test_basic_partial_and_mi_have_all_pairs(self) -> None:
+        correlation = corr_matrices(self.primary, VARIABLES, "5min")
+        pairs = pair_table(correlation, CFG)
+        partial = partial_table(
+            self.primary,
+            VARIABLES,
+            list(CFG["correlation"]["covariates"]),
+            correlation.pearson,
+            CFG,
+        )
+        partial = cross_validate(self.primary, partial, "cwrt", CFG)
+        mutual_information = mutual_information_table(self.primary, VARIABLES, CFG)
+        self.assertEqual(len(pairs), 45)
+        self.assertEqual(len(partial), 45)
+        self.assertEqual(len(mutual_information), 45)
+
+    def test_interactive_metrics_include_dynamic_binned_crosscheck(self) -> None:
+        cfg = deepcopy(CFG)
+        cfg["stratify"]["min_rows"] = 3
+        metrics = pair_metrics(self.primary, "flow", "oa_t", cfg)
+        self.assertGreater(metrics.binned_bins, 0)
+        self.assertTrue(np.isfinite(metrics.binned_r))
+        self.assertIsInstance(metrics.binned_agrees_partial, bool)
+
+    def test_vif_reports_exact_collinearity(self) -> None:
+        index = pd.date_range("2026-01-01", periods=100, freq="1min")
+        x = np.linspace(0, 1, 100)
+        frame = pd.DataFrame({"x": x, "duplicate": x, "z": np.sin(x)}, index=index)
+        result = collinearity_diagnostics(frame, ["x", "duplicate", "z"], CFG)
+        self.assertTrue(result.table.loc[result.table.variable == "x", "display_high"].iloc[0])
+
+    def test_stratification_and_bootstrap_schemas(self) -> None:
+        cfg = deepcopy(CFG)
+        cfg["stratify"]["min_rows"] = 3
+        variables = ["elec_kw", "cwrt", "oa_t"]
+        table = stratified_correlations(self.primary, variables, cfg)
+        summary = stratification_summary(table)
+        pairs = pair_table(corr_matrices(self.primary, variables, "5min"), cfg)
+        effective = effective_sample_table(pairs, self.primary, variables, cfg)
+        uncertainty = bootstrap_correlations(
+            self.primary, variables, cfg, point_table=pairs, reps=10
+        )
+        self.assertEqual(len(summary), 3)
+        self.assertEqual(len(effective), 3)
+        self.assertEqual(len(uncertainty), 3)
+        self.assertIn("spearman_ci_low", uncertainty.columns)
+
+    def test_verdict_can_identify_robust_pair(self) -> None:
+        keys = {"var_x": "x", "var_y": "y"}
+        base = pd.DataFrame(
+            [{**keys, "freq": "15min", "n": 100, "pearson_r": 0.7,
+              "spearman_r": 0.72, "abs_diff": 0.02, "sign": "+",
+              "strength_spearman": "moderate"}]
+        )
+        lag = pd.DataFrame(
+            [{**keys, "r_lag0": 0.7, "best_lag_min": 0, "lagged_r": 0.7,
+              "gain_ratio": 1.0, "leader": "unidentifiable", "population": "A",
+              "direction_identifiable": False}]
+        )
+        partial = pd.DataFrame(
+            [{**keys, "partial_r": 0.6, "binned_r": 0.58, "covars_used": "machine",
+              "collinear_with_covar": False, "agree": True}]
+        )
+        mutual_information = pd.DataFrame([{**keys, "mi_mean": 0.3, "mi_rank_pct": 0.4}])
+        uncertainty = pd.DataFrame(
+            [{**keys, "pearson_ci_low": 0.5, "pearson_ci_high": 0.8,
+              "spearman_ci_low": 0.52, "spearman_ci_high": 0.82,
+              "ci_crosses_zero": False}]
+        )
+        effective = pd.DataFrame(
+            [{**keys, "rho1_x": 0.2, "rho1_y": 0.2, "n_eff": 80,
+              "n_eff_low": False}]
+        )
+        strata = pd.DataFrame(
+            [{**keys, "machine_strata": 2, "machine_sign_stable": True,
+              "machine_nonzero_signs": 1, "all_strata": 2,
+              "strata_sign_stable": True, "strata_nonzero_signs": 1,
+              "strata_spearman_min": 0.6, "strata_spearman_max": 0.75,
+              "strata_spearman_range": 0.15}]
+        )
+        scales = pd.DataFrame(
+            [{**keys, "scale_spearman_min": 0.65, "scale_spearman_max": 0.75,
+              "scale_range": 0.1, "frequency_sign_stable": True,
+              "frequency_nonzero_signs": 1}]
+        )
+        result = verdict_table(
+            base, lag, partial, mutual_information, uncertainty, effective,
+            strata, scales, CFG
+        )
+        self.assertEqual(result.loc[0, "verdict"], "robust")
+        self.assertEqual(result.loc[0, "direction"], "positive")
+
+
+if __name__ == "__main__":
+    unittest.main()

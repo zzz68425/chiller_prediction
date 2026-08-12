@@ -1,6 +1,6 @@
-"""前處理階段 1(§15):discover + load。
+"""P1：盤點真實 CSV、辨識點位並驗證可載入性。
 
-對應規格:資料前處理開發規格_可重複套用版.md
+現行依據：SPEC.md 第 2–3 章。
 
 回報:發現的機台、點位、各點位筆數、未識別的 TagName。
 用法: python -m scripts.p1_discover_load
@@ -33,7 +33,7 @@ def _run() -> None:
               f"{p.short_tag(prefix)}")
 
     if inv.unmatched:
-        # 未識別的 TagName 一律 WARN 並列出(§1.2)
+        # 未識別的 TagName 一律 WARN 並列出，避免漏掉新點位。
         for tag, d in inv.unmatched:
             rep.warn(f"unrecognised TagName: {tag}  ({d})")
     else:
@@ -52,7 +52,7 @@ def _run() -> None:
     for m, miss in comp.missing_required.items():
         rep.fail(f"{m} missing REQUIRED points: {miss}")
     for m, miss in comp.missing_optional.items():
-        rep.warn(f"{m} missing optional points: {miss} -> 相關衍生欄位無法計算")
+        rep.warn(f"{m} missing optional points: {miss}")
     if comp.missing_global:
         rep.fail(f"missing REQUIRED global points: {comp.missing_global}")
     for k, tags in comp.duplicated.items():
@@ -100,17 +100,6 @@ def _run() -> None:
           f"end spread {(ends.max() - ends.min())}")
     print(f"   rows per point: min {tbl.rows_final.min():,}  "
           f"median {int(tbl.rows_final.median()):,}  max {tbl.rows_final.max():,}")
-
-    # 極端值掃描:COP 欄位可能出現 int64 溢位值(§6.1),先看有沒有
-    print("\n5) value range scan (int64 overflow / sentinel detection)")
-    hit = False
-    for st in stats:
-        if abs(st.value_min) > 1e12 or abs(st.value_max) > 1e12:
-            hit = True
-            rep.warn(f"{st.key}: extreme values [{st.value_min:.3g}, {st.value_max:.3g}] "
-                     f"-> 疑似 int64 溢位或哨兵值,清洗階段須以 np.isfinite + 範圍雙重檢查")
-    if not hit:
-        print("   no |value| > 1e12 found")
 
     print(f"\nstage 1 result: {rep.summary()}")
 

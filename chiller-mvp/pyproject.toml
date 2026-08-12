@@ -1,7 +1,7 @@
 [project]
 name = "chiller-mvp"
 version = "0.1.0"
-description = "冰水主機 BMS 資料前處理與相關性分析"
+description = "冰水主機真實 BMS 資料清洗、相關性分析與互動呈現"
 readme = "README.md"
 # 下限訂 3.12 是因為程式用到 PEP 604 等語法;實際開發與驗證都在 3.14.6。
 requires-python = ">=3.12"
@@ -16,10 +16,10 @@ dependencies = [
     "matplotlib>=3.11.1",
     "seaborn>=0.13.2",
     "pyarrow>=25.0.0",       # parquet
-    # block bootstrap:自行實作 stationary bootstrap 容易在區塊長度與
-    # 環繞取樣上出錯,VIF 與偏相關則用純 numpy 即可,故只加這一個套件。
+    # stationary bootstrap 使用已驗證套件，避免自行實作區塊與環繞取樣。
     "arch>=7.0",             # StationaryBootstrap
     "pyyaml>=6.0.3",         # preprocess.yaml / analysis.yaml
+    "streamlit>=1.59.1",
 ]
 
 [dependency-groups]

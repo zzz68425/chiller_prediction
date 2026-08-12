@@ -1,27 +1,18 @@
-"""P4 §4 資料準備:結構篩選、廠級合併、降頻。
+"""分析資料契約：由對齊寬表建立運轉中廠級資料，並安全降頻。
 
-輸入只有 `raw_1min.parquet`。**不讀 P3 的清洗版,也不讀旗標層。**
-
-不讀清洗版(陷阱 #3):清洗版做了內插,而補值是「用鄰居猜」——相關性量測的正是
-變數之間的共變關係,用合成值填進去會人為提高相關係數。
-
-不讀旗標層:所需資訊全部可由 raw 直接推導,而且比旗標更可靠——
-  * 真實中斷    `raw.isna().all(axis=1)`,與旗標層的 gap.all_columns 逐筆一致(75 筆)
-  * 機台切換    `groupby(bucket).machine.nunique() > 1`
-  * 資料邊界    bucket 為首 / 末
-  旗標層的 `is_run` 反而不能用:它算在 P3 補值**之後**的值上,
-  與 `elec_kw > 0` 差 9 筆(CH4),差異來自補值政策而非門檻,拿來當「免門檻」的
-  證據會把兩件事混在一起。
+清洗只做三件事：以 ``elec_kw > 0`` 選出運轉機台、拒絕多機同時運轉、把
+NaN／inf／型別溢位哨兵留作缺值。沒有內插，也沒有物理合理值域門檻。
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
-from ..preprocess.common import InvariantError, Report
+from ..preprocess.common import InvariantError, Report, duration_seconds
 
 MACHINE_COL = "machine"
 N_SAMPLES_COL = "n_samples"
@@ -29,212 +20,283 @@ COMPLETENESS_COL = "completeness"
 
 
 @dataclass(frozen=True)
-class PlantFrame:
-    """單一頻率下的廠級資料。一列 = 某台機在某個時間桶內的平均狀態。"""
+class PreparedAnalysis:
+    """資料準備結果；``timeline`` 只用於品質診斷，不會寫成分析輸入。"""
 
-    data: pd.DataFrame          # 索引 bucket;含 machine / n_samples / completeness
+    timeline: pd.DataFrame
+    analysis: pd.DataFrame
+    machines: list[str]
+    variables: list[str]
+    funnel: dict[str, int]
+    missing_by_variable: dict[str, int]
+    consistency: dict[str, dict[str, int | float | str]]
+
+
+@dataclass(frozen=True)
+class PlantFrame:
+    """單一頻率下的資料；一列是某台機器在一個時間桶內的平均狀態。"""
+
+    data: pd.DataFrame
     freq: str
     machines: list[str]
     variables: list[str]
     expected_per_bucket: int
     dropped_incomplete: int
-    dropped_rows: pd.DataFrame          # 被 completeness 濾掉的桶,供診斷用
+    dropped_rows: pd.DataFrame
     funnel: dict[str, int] = field(default_factory=dict)
 
     @property
     def unique_index(self) -> pd.DataFrame:
-        """時序方法(落後相關、autocorr、bootstrap)專用的唯一索引版本。
-
-        拆桶後跨機台切換的桶會有兩列共用同一個時間戳,`shift()` 在重複索引上
-        語意不明(陷阱 #16)。
-        """
         return self.data[~self.data.index.duplicated(keep="first")]
 
 
-# ---------------------------------------------------------------------------
-# §4.2 結構篩選 —— 只排除結構性無效值,不做任何範圍判斷
-# ---------------------------------------------------------------------------
+def discover_machines_from_columns(columns: pd.Index | list[str]) -> list[str]:
+    """從 ``<machine>.elec_kw`` 欄位推導機台，不讀 raw 目錄。"""
+    pattern = re.compile(r"^(?P<machine>[^.]+)\.elec_kw$")
+    machines = sorted(
+        match.group("machine")
+        for column in columns
+        if (match := pattern.match(str(column)))
+    )
+    if not machines:
+        raise InvariantError("找不到任何 <machine>.elec_kw 欄位，無法推導機台")
+    return machines
 
 
-def structural_valid(s: pd.Series, sentinel_limit: float) -> pd.Series:
-    """僅排除結構性無效值:值不存在(NaN/inf)、或型別錯誤(int64 溢位哨兵值)。
+def structural_valid(series: pd.Series, sentinel_limit: float) -> pd.Series:
+    """結構有效：有限數值且不是明顯型別溢位哨兵。"""
+    values = series.to_numpy(dtype=float)
+    return pd.Series(
+        np.isfinite(values) & (np.abs(values) < sentinel_limit),
+        index=series.index,
+    )
 
-    這不是門檻——「太大或太小」是主觀判斷,「不是一個數」不是。
-    """
-    v = s.to_numpy(dtype=float)
-    return pd.Series(np.isfinite(v) & (np.abs(v) < sentinel_limit), index=s.index)
 
-
-def running_mask(raw: pd.DataFrame, machine: str) -> pd.Series:
-    """停機判定:elec_kw > 0。
-
-    不需要推導門檻:實測 0 與最小運轉值之間沒有任何一筆資料
-    (非零最小值 CH4 21.1 / CH5 42.9),`> 0` 與推導門檻的篩選結果差 0 筆。
-
-    ⚠️ 停機列必須整台排除(陷阱 #2)。「其他欄位會歸零」的假設是錯的:
-    只有電功率與冷凍能力會歸零,溫度與壓力在停機期間仍持續讀值——
-    那是管內滯留水溫與冷媒均壓值,不是系統運轉值。不濾掉會嚴重污染整個矩陣。
-    """
-    return raw[f"{machine}.elec_kw"] > 0
+def running_mask(raw: pd.DataFrame, machine: str, sentinel_limit: float) -> pd.Series:
+    """唯一運轉規則是有效的 ``elec_kw > 0``。"""
+    power = raw[f"{machine}.elec_kw"]
+    return structural_valid(power, sentinel_limit) & power.gt(0)
 
 
 def _source_column(raw: pd.DataFrame, machine: str, variable: str) -> str | None:
-    """分機點位用 `<machine>.<var>`,全場點位(oa_t)直接用欄名。"""
     per_machine = f"{machine}.{variable}"
     if per_machine in raw.columns:
         return per_machine
     return variable if variable in raw.columns else None
 
 
-# ---------------------------------------------------------------------------
-# §4.3 廠級合併
-# ---------------------------------------------------------------------------
+def _validate_aligned_input(raw: pd.DataFrame) -> None:
+    if not isinstance(raw.index, pd.DatetimeIndex):
+        raise InvariantError("對齊資料必須使用 DatetimeIndex")
+    if not raw.index.is_monotonic_increasing or not raw.index.is_unique:
+        raise InvariantError("對齊資料 timestamp 必須單調遞增且唯一")
 
 
-def build_plant_series(
+def build_analysis_frame(
     raw: pd.DataFrame,
-    machines: list[str],
     variables: list[str],
     cfg: dict,
     rep: Report,
-) -> tuple[pd.DataFrame, dict[str, int]]:
-    """兩台從不同時運轉,取「當時在跑的那台」壓成一組欄位。
+) -> PreparedAnalysis:
+    """由寬表建立 ``machine + variables`` 的運轉資料。"""
+    _validate_aligned_input(raw)
+    machines = discover_machines_from_columns(raw.columns)
+    sentinel = float(cfg["preparation"]["sentinel_abs_limit"])
 
-    回傳的 DataFrame 保留完整長度,停機列的 machine 為 NaN(供桶診斷用),
-    真正的分析在 downsample() 時由 groupby 自動排除。
-    """
-    sentinel = float(cfg["filter"]["sentinel_limit"])
-    running = {m: running_mask(raw, m) for m in machines}
-    n_running = sum(r.astype(int) for r in running.values())
+    missing_sources: list[str] = []
+    for machine in machines:
+        for variable in variables:
+            if _source_column(raw, machine, variable) is None:
+                missing_sources.append(f"{machine}.{variable}")
+    if missing_sources:
+        raise InvariantError(f"分析必要欄位缺失：{missing_sources}")
 
-    # ⚠️ 必須 assert(陷阱 #4 的近親):若運轉策略改變成兩台並聯,
-    # 下面的 mask 疊加只會留下最後一台,第二台的功率憑空消失,
-    # 而數值看起來完全合理 —— 最難察覺的錯誤類型。
-    if int(n_running.max()) > 1:
-        bad = n_running > 1
+    running = {m: running_mask(raw, m, sentinel) for m in machines}
+    n_running = sum(mask.astype(np.int8) for mask in running.values())
+    simultaneous = n_running > 1
+    if simultaneous.any():
+        first = raw.index[simultaneous][0]
         raise InvariantError(
-            f"偵測到 {int(bad.sum())} 分鐘有多台同時運轉,"
-            f"首次於 {raw.index[bad][0]}。"
-            f"廠級合併假設同時最多一台,此結果不可信,請改用加權合併邏輯。"
+            f"偵測到 {int(simultaneous.sum())} 分鐘有多台同時運轉，首次於 {first}；"
+            "現行廠級資料契約不允許任意選取或相加。"
         )
 
-    plant = pd.DataFrame(index=raw.index)
-    plant[MACHINE_COL] = pd.Series(pd.NA, index=raw.index, dtype="object")
-    for m in machines:
-        plant.loc[running[m], MACHINE_COL] = m
+    timeline = pd.DataFrame(index=raw.index)
+    timeline.index.name = "timestamp"
+    timeline[MACHINE_COL] = pd.Series(pd.NA, index=raw.index, dtype="string")
+    for machine, mask in running.items():
+        timeline.loc[mask, MACHINE_COL] = machine
 
-    funnel: dict[str, int] = {"raw_rows": len(raw)}
-    n_all_nan = int(raw.isna().all(axis=1).sum())
-    funnel["real_gap_rows"] = n_all_nan
-    for m in machines:
-        funnel[f"running_{m}"] = int(running[m].sum())
-        funnel[f"off_{m}"] = int((raw[f"{m}.elec_kw"] == 0).sum())
-        funnel[f"nan_{m}"] = int(raw[f"{m}.elec_kw"].isna().sum())
-    funnel["no_machine_running"] = int(plant[MACHINE_COL].isna().sum())
-    funnel["merged_usable_rows"] = int(plant[MACHINE_COL].notna().sum())
+    funnel: dict[str, int] = {
+        "aligned_rows": len(raw),
+        "communication_gap_rows": int(raw.isna().all(axis=1).sum()),
+        "simultaneous_running_rows": int(simultaneous.sum()),
+    }
+    for machine in machines:
+        power = raw[f"{machine}.elec_kw"]
+        valid = structural_valid(power, sentinel)
+        funnel[f"running_{machine}"] = int(running[machine].sum())
+        funnel[f"zero_{machine}"] = int((valid & power.eq(0)).sum())
+        funnel[f"negative_{machine}"] = int((valid & power.lt(0)).sum())
+        funnel[f"nonfinite_{machine}"] = int((~np.isfinite(power.to_numpy(float))).sum())
+        funnel[f"sentinel_{machine}"] = int(
+            (np.isfinite(power.to_numpy(float)) & power.abs().ge(sentinel)).sum()
+        )
 
-    invalid_cells = 0
-    for v in variables:
-        col = pd.Series(np.nan, index=raw.index, dtype=float)
-        for m in machines:
-            src = _source_column(raw, m, v)
-            if src is None:
-                continue
-            col = col.mask(running[m], raw[src])
-        ok = structural_valid(col, sentinel)
-        invalid_cells += int((col.notna() & ~ok).sum())
-        plant[v] = col.where(ok)
-    funnel["structurally_invalid_cells"] = invalid_cells
+    structural_invalid_cells = 0
+    for variable in variables:
+        merged = pd.Series(np.nan, index=raw.index, dtype=float)
+        for machine, mask in running.items():
+            source = _source_column(raw, machine, variable)
+            assert source is not None
+            merged.loc[mask] = raw.loc[mask, source]
+        valid = structural_valid(merged, sentinel)
+        structural_invalid_cells += int((merged.notna() & ~valid).sum())
+        timeline[variable] = merged.where(valid)
 
-    # §11 不變量:守恆與輪流運轉
-    for m in machines:
-        total = funnel[f"running_{m}"] + funnel[f"off_{m}"] + funnel[f"nan_{m}"]
-        if total != len(raw):
-            rep.fail(f"{m} 筆數不守恆:{total:,} != {len(raw):,}")
-    if funnel["merged_usable_rows"] > len(raw):
-        rep.fail("合併後筆數超過原始總筆數")
-    rep.note(f"n_running max = {int(n_running.max())}")
-    return plant, funnel
+    analysis = timeline[timeline[MACHINE_COL].notna()].copy()
+    analysis[MACHINE_COL] = analysis[MACHINE_COL].astype(str)
+    analysis.index.name = "timestamp"
+    funnel["no_machine_running_rows"] = int(timeline[MACHINE_COL].isna().sum())
+    funnel["analysis_rows"] = len(analysis)
+    funnel["structurally_invalid_cells"] = structural_invalid_cells
 
+    if not analysis["elec_kw"].gt(0).all():
+        rep.fail("analysis_1min 內出現 elec_kw <= 0 或缺值")
+    if analysis.index.duplicated().any():
+        rep.fail("analysis_1min timestamp 不唯一")
+    rep.raise_if_failed("analysis frame")
 
-# ---------------------------------------------------------------------------
-# §4.4 降頻:單位為 (時間桶, 機台)
-# ---------------------------------------------------------------------------
+    missing = {variable: int(analysis[variable].isna().sum()) for variable in variables}
+    consistency: dict[str, dict[str, int | float | str]] = {}
+    for name, rule in cfg["preparation"].get("consistency", {}).items():
+        left, right = str(rule["left"]), str(rule["right"])
+        checked = analysis[[left, right]].notna().all(axis=1)
+        violated = checked & ~analysis[left].gt(analysis[right])
+        n_checked = int(checked.sum())
+        n_violated = int(violated.sum())
+        consistency[name] = {
+            "rule": f"{left} > {right}",
+            "checked": n_checked,
+            "violated": n_violated,
+            "violation_rate": n_violated / n_checked if n_checked else 0.0,
+        }
 
-
-def _base_interval(index: pd.DatetimeIndex) -> pd.Timedelta:
-    return pd.Timedelta(seconds=float(pd.Series(index).diff().dt.total_seconds().mode().iloc[0]))
-
-
-def downsample(plant: pd.DataFrame, freq: str, variables: list[str],
-               machines: list[str], cfg: dict) -> PlantFrame:
-    """groupby(['bucket','machine']).mean(),附 n_samples / completeness。
-
-    ⚠️ 單位必須是 (bucket, machine) 而非只有 bucket(陷阱 #4)。
-    跨越機台切換的桶若直接對整桶取平均,會把兩台不同機器的值混在一起,
-    產生「不存在的運轉狀態」——例如 elec_kw 71.6(CH4 103.4 與 CH5 42.9 的平均)、
-    h_p 7.73(兩個不同感測器的平均)。用 groupby 自動拆成兩筆,
-    每筆都是單一機台的真實狀態,不需要任何特殊處理分支。
-    """
-    base = _base_interval(plant.index)
-    expected = max(int(pd.Timedelta(freq) / base), 1)
-    bucket = plant.index.floor(freq)
-
-    grp = plant.groupby([bucket, plant[MACHINE_COL]], observed=True)
-    out = grp[variables].mean()
-    out[N_SAMPLES_COL] = grp.size()
-    out[COMPLETENESS_COL] = out[N_SAMPLES_COL] / expected
-
-    out = out.reset_index()
-    out = out.rename(columns={out.columns[0]: "bucket"})
-    out = out.set_index("bucket").sort_index()
-
-    # completeness 低於門檻的桶代表性不足。兩欄都保留在輸出中,不只用來過濾——
-    # 後續檢查異常結果時可回頭看是不是桶的問題,換批資料時不完整桶暴增即代表通訊劣化。
-    min_c = float(cfg["filter"]["min_completeness"])
-    keep = out[COMPLETENESS_COL] >= min_c
-    dropped = int((~keep).sum())
-    return PlantFrame(
-        data=out[keep], freq=freq, machines=machines, variables=variables,
-        expected_per_bucket=expected, dropped_incomplete=dropped,
-        dropped_rows=out[~keep],
+    rep.note(f"machines={machines}")
+    rep.note(f"n_running max={int(n_running.max())}")
+    return PreparedAnalysis(
+        timeline=timeline,
+        analysis=analysis,
+        machines=machines,
+        variables=list(variables),
+        funnel=funnel,
+        missing_by_variable=missing,
+        consistency=consistency,
     )
 
 
-def diagnose_buckets(raw: pd.DataFrame, plant: pd.DataFrame, pf: PlantFrame,
-                     freq: str, min_completeness: float) -> pd.DataFrame:
-    """列出不完整桶並判定成因。四種成因全部由 raw 直接推導,不需要旗標層。
+def validate_analysis_frame(
+    frame: pd.DataFrame,
+    variables: list[str],
+    cfg: dict,
+) -> list[str]:
+    """驗證磁碟上的分析資料契約，回傳資料中的機台清單。"""
+    if not isinstance(frame.index, pd.DatetimeIndex):
+        raise InvariantError("analysis_1min 必須使用 DatetimeIndex")
+    if not frame.index.is_monotonic_increasing or not frame.index.is_unique:
+        raise InvariantError("analysis_1min timestamp 必須單調遞增且唯一")
+    required = [MACHINE_COL, *variables]
+    missing = [column for column in required if column not in frame.columns]
+    if missing:
+        raise InvariantError(f"analysis_1min 缺少欄位：{missing}")
+    if frame[MACHINE_COL].isna().any():
+        raise InvariantError("analysis_1min 不得包含 machine 缺值列")
+    if not frame["elec_kw"].gt(0).all():
+        raise InvariantError("analysis_1min 只能包含 elec_kw > 0 的運轉列")
+    sentinel = float(cfg["preparation"]["sentinel_abs_limit"])
+    values = frame[variables].to_numpy(float)
+    finite = np.isfinite(values)
+    if np.any(finite & (np.abs(values) >= sentinel)):
+        raise InvariantError("analysis_1min 仍含型別溢位哨兵")
+    return sorted(frame[MACHINE_COL].astype(str).unique().tolist())
 
-    診斷對象含「已被 completeness 濾掉」的桶 —— 那些正是最值得看的
-    (機台切換桶被拆成兩列,少的那一列往往低於門檻而消失在 pf.data 裡)。
-    """
-    bucket = plant.index.floor(freq)
-    is_gap = raw.isna().all(axis=1)
-    gap_min = is_gap.groupby(bucket).sum()
-    # plant_off 必須排除通訊中斷:中斷列的 machine 也是 NaN,兩者都標會變成無資訊的重複標籤
-    off_min = (plant[MACHINE_COL].isna() & ~is_gap).groupby(bucket).sum()
-    n_machine = plant.groupby(bucket)[MACHINE_COL].nunique()
-    first_b, last_b = bucket[0], bucket[-1]
 
-    allb = pd.concat([pf.data, pf.dropped_rows]).sort_index()
-    inc = allb[allb[COMPLETENESS_COL] < 1.0]
-    rows = []
-    for ts, r in inc.iterrows():
-        causes = []
-        if n_machine.get(ts, 0) > 1:
+def _base_interval(index: pd.DatetimeIndex) -> pd.Timedelta:
+    differences = pd.Series(index).diff().dt.total_seconds().dropna()
+    if differences.empty:
+        raise InvariantError("資料不足，無法推導降頻所需的基礎間隔")
+    return pd.to_timedelta(float(differences.mode().iloc[0]), unit="s")
+
+
+def downsample(
+    analysis: pd.DataFrame,
+    freq: str,
+    variables: list[str],
+    machines: list[str],
+    cfg: dict,
+) -> PlantFrame:
+    """依 ``(bucket, machine)`` 平均並以桶完整率作結構篩選。"""
+    base = _base_interval(analysis.index)
+    bucket_duration = pd.to_timedelta(duration_seconds(freq), unit="s")
+    expected = max(int(bucket_duration / base), 1)
+    work = analysis[[MACHINE_COL, *variables]].copy()
+    work["_bucket"] = analysis.index.floor(freq)
+    grouped = work.groupby(["_bucket", MACHINE_COL], observed=True)
+    out = grouped[variables].mean()
+    out[N_SAMPLES_COL] = grouped.size()
+    out[COMPLETENESS_COL] = out[N_SAMPLES_COL] / expected
+    out = out.reset_index().rename(columns={"_bucket": "bucket"})
+    out = out.set_index("bucket").sort_index()
+
+    minimum = float(cfg["resample"]["min_completeness"])
+    keep = out[COMPLETENESS_COL] >= minimum
+    return PlantFrame(
+        data=out[keep].copy(),
+        freq=freq,
+        machines=list(machines),
+        variables=list(variables),
+        expected_per_bucket=expected,
+        dropped_incomplete=int((~keep).sum()),
+        dropped_rows=out[~keep].copy(),
+    )
+
+
+def diagnose_buckets(
+    raw: pd.DataFrame,
+    timeline: pd.DataFrame,
+    frame: PlantFrame,
+    freq: str,
+    minimum: float,
+) -> pd.DataFrame:
+    """在準備階段用對齊寬表辨識不完整桶成因。"""
+    bucket = raw.index.floor(freq)
+    gap_minutes = raw.isna().all(axis=1).groupby(bucket).sum()
+    off_minutes = timeline[MACHINE_COL].isna().groupby(bucket).sum() - gap_minutes
+    machine_count = timeline.groupby(bucket)[MACHINE_COL].nunique()
+    first_bucket, last_bucket = bucket[0], bucket[-1]
+
+    all_buckets = pd.concat([frame.data, frame.dropped_rows]).sort_index()
+    incomplete = all_buckets[all_buckets[COMPLETENESS_COL] < 1.0]
+    rows: list[dict] = []
+    for timestamp, row in incomplete.iterrows():
+        causes: list[str] = []
+        if machine_count.get(timestamp, 0) > 1:
             causes.append("machine_switch")
-        if gap_min.get(ts, 0) > 0:
-            causes.append("comm_gap")
-        if ts in (first_b, last_b):
-            causes.append("record_boundary")
-        if off_min.get(ts, 0) > 0:
+        if gap_minutes.get(timestamp, 0) > 0:
+            causes.append("communication_gap")
+        if off_minutes.get(timestamp, 0) > 0:
             causes.append("plant_off")
-        rows.append({
-            "bucket": ts, "machine": r[MACHINE_COL],
-            "n_samples": int(r[N_SAMPLES_COL]),
-            "expected": pf.expected_per_bucket,
-            "completeness": float(r[COMPLETENESS_COL]),
-            "kept": bool(r[COMPLETENESS_COL] >= float(min_completeness)),
-            "cause": "+".join(causes) if causes else "unknown",
-        })
+        if timestamp in (first_bucket, last_bucket):
+            causes.append("record_boundary")
+        rows.append(
+            {
+                "bucket": timestamp,
+                "machine": row[MACHINE_COL],
+                "n_samples": int(row[N_SAMPLES_COL]),
+                "expected": frame.expected_per_bucket,
+                "completeness": float(row[COMPLETENESS_COL]),
+                "kept": bool(row[COMPLETENESS_COL] >= minimum),
+                "cause": "+".join(causes) if causes else "unknown",
+            }
+        )
     return pd.DataFrame(rows)

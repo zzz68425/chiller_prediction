@@ -1,11 +1,7 @@
-"""P4 §6.2 落後相關掃描。
+"""SPEC.md §6.2 落後相關掃描。
 
-熱力系統有熱慣性,同時刻比對會低估關係:實測 `thermal_kw ~ elec_kw` 在 lag 0
-只有 +0.050,但把 elec_kw 往後推幾分鐘後明顯上升 —— **負載與耗電的關係被相位差藏住了**。
-
-⚠️ shift 不可在合併後的廠級序列上直接做(規格 §6.2 的範例程式碼會踩到):
-  1. 跨機台切換點的 shift 會把 CH4 的值配上 CH5 的值 —— 那是兩台不同的機器;
-  2. 跨通訊中斷的 shift 會把中斷前後接起來,`t+lag` 其實不是 lag 分鐘後。
+shift 不可跨越機台切換或缺少的時間戳；本模組先切成「同機台且時間連續」的區段，
+只在區段內形成配對。
 本模組先把序列切成「同一台機、連續無中斷」的區段,只在區段內部配對,
 再把所有區段的配對**併成一個母體**計算相關(等同於以樣本數加權,但不需要
 Fisher z 轉換,也不會被短區段的極端 r 拉走)。
@@ -35,11 +31,19 @@ class LagScan:
 
 
 def segment_ids(plant: pd.DataFrame) -> np.ndarray:
-    """把序列切成「同一台機、連續無中斷」的區段。停機/中斷列標為 -1。"""
+    """把序列切成「同一台機、時間戳連續」的區段。無機台列標為 -1。"""
+    if not isinstance(plant.index, pd.DatetimeIndex):
+        raise TypeError("lag scan requires a DatetimeIndex")
     m = plant[MACHINE_COL]
     valid = m.notna().to_numpy()
     key = m.fillna("__OFF__")
-    seg = (key != key.shift()).cumsum().to_numpy()
+    differences = pd.Series(plant.index, index=plant.index).diff()
+    positive = differences[differences > pd.Timedelta(0)]
+    base = positive.mode().iloc[0] if not positive.empty else pd.NaT
+    discontinuity = differences.ne(base)
+    discontinuity.iloc[0] = True
+    new_segment = key.ne(key.shift()) | discontinuity | ~m.notna()
+    seg = new_segment.cumsum().to_numpy()
     return np.where(valid, seg, -1)
 
 
@@ -54,8 +58,7 @@ def scan_lags(plant: pd.DataFrame, variables: list[str], max_lag_min: int,
               base_minutes: int = 1, center_by_machine: bool = True) -> LagScan:
     """center_by_machine:計算前先把每個變數在「各機台內」去平均。
 
-    ⚠️ 不去平均等於沒有控制 machine(§4.5)。兩台的運轉期不重疊,CH5 只在 6/17-7/24,
-    機台身分幾乎等同「夏季」,直接把兩台的樣本併成一個母體時,
+    不去平均等於沒有控制 machine。若不同機台的運轉期不重疊，直接合併時，
     機台之間的平均差會被算成共變 —— 那是季節效應不是物理關係。
     去平均後的合併等價於以 machine dummy 為共變量的偏相關,
     但仍保有「同一台機內部」的時間結構,落後掃描才有意義。
@@ -136,7 +139,7 @@ def scan_lags(plant: pd.DataFrame, variables: list[str], max_lag_min: int,
 
 def check_lag0_matches(scan: LagScan, contemporaneous: pd.DataFrame,
                        variables: list[str], rep, tol: float = 1e-3) -> float:
-    """§11 不變量:落後相關在 lag=0 處等於同時刻相關。
+    """不變量：落後相關在 lag=0 處等於同時刻相關。
 
     兩者的缺值處理不同(此處 listwise、basic 用 pairwise),所以比對允許微小差異,
     但實際偏差應該遠小於容差 —— 缺值只有 2 格。
@@ -165,26 +168,41 @@ def scan_populations(plant: pd.DataFrame, variables: list[str], max_lag_min: int
     return out
 
 
-def combine_optimal(scans: dict[str, LagScan], machines: list[str],
-                    policy: str, direction_eps: float) -> pd.DataFrame:
+def select_population(scans: dict[str, LagScan], machines: list[str], policy: str) -> str:
+    """把設定政策解析成實際母體名稱。"""
+    if policy == "largest_coverage":
+        return max(machines, key=lambda m: int(scans[m].segment_lengths.sum()))
+    if policy == "per_machine_max":
+        return policy
+    if policy not in scans:
+        raise ValueError(f"unknown lag population policy: {policy}")
+    return policy
+
+
+def combine_optimal(
+    scans: dict[str, LagScan],
+    machines: list[str],
+    policy: str,
+    direction_eps: float,
+) -> tuple[pd.DataFrame, pd.DataFrame, str]:
     """依 policy 選出判定用的落後結果,並標註方向是否可辨識。"""
     frames = []
     for pop, sc in scans.items():
         frames.append(sc.optimal.assign(population=pop))
     allpop = pd.concat(frames, ignore_index=True)
 
-    if policy == "largest_coverage":
-        # 運轉時數最長的機台。以資料推導而非寫死機台名(§12),
-        # 換場站或換批資料都會自動選到工況最完整的那台。
-        best_m = max(machines, key=lambda m: int(scans[m].segment_lengths.sum()))
-        chosen = allpop[allpop.population == best_m].copy()
-    elif policy == "per_machine_max":
+    selected = select_population(scans, machines, policy)
+    if selected == "per_machine_max":
         sub = allpop[allpop.population.isin(machines)]
         idx = sub.groupby(["var_x", "var_y"]).gain_ratio.idxmax()
         chosen = sub.loc[idx].copy()
     else:
-        chosen = allpop[allpop.population == policy].copy()
+        chosen = allpop[allpop.population == selected].copy()
     chosen["direction_identifiable"] = chosen.direction_margin >= direction_eps
     chosen.loc[chosen.best_lag_min == 0, "direction_identifiable"] = False
     chosen.loc[~chosen.direction_identifiable, "leader"] = "unidentifiable"
-    return chosen.sort_values("gain_ratio", ascending=False).reset_index(drop=True), allpop
+    return (
+        chosen.sort_values("gain_ratio", ascending=False).reset_index(drop=True),
+        allpop,
+        selected,
+    )

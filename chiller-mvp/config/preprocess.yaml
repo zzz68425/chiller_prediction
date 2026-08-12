@@ -1,31 +1,19 @@
-# 狀態:P1–P3 已執行完成。本檔為 data/*.parquet 的重現依據,
-# 除非更換資料批次否則不再修改。
-# P4 相關性分析僅讀取 raw_1min.parquet,不套用本檔的值層清洗設定,
-# 參數見 config/analysis.yaml。
-# =============================================================================
-# 冰水主機資料前處理 — 全部門檻、常數、正規表達式集中於此
-# 本檔所有 §x.y 引用指向:資料前處理開發規格_可重複套用版.md
-# 設計原則(規格 §0):發現 > 寫死;推導 > 常數;不變量 vs 參考輪廓分層
-# 程式中不得出現任何機台名稱、日期、筆數的字面值。
-# =============================================================================
+# 真實 BMS CSV 的點位發現、載入與時間網格對齊。
+# 現行依據：SPEC.md 第 2–4 章。這裡不含 P3 的補值、穩態或運轉門檻。
 
 paths:
-  raw_dir: raw                   # 原始 CSV 輸入
-  data_dir: data                 # 處理後 parquet 輸出
-  artifacts_dir: artifacts       # reference_profile.json / derived_params.json
-  outputs_dir: outputs           # 報告與圖表
+  raw_dir: raw
+  data_dir: data
+  artifacts_dir: artifacts
+  outputs_dir: outputs
 
-# -----------------------------------------------------------------------------
-# §1 點位自動識別
-# -----------------------------------------------------------------------------
+output:
+  aligned_file: raw_1min.parquet
+  alignment_report: alignment_report.json
+
 discovery:
-  # 遞迴搜尋:目錄層數不假設。實際資料是 raw/<群組>/<群組>/<TagDir>/*.csv,
-  # 比規格範例多一層,所以用 rglob 找「含 CSV 的葉目錄」而非固定深度。
   csv_glob: "*.csv"
-  tag_dir_prefix: "Drivers.ModbusTcpNetwork."   # 僅用於報告時縮短顯示
-
-  # 以正規表達式從 TagName 萃取角色與機台,不比對完整字串。
-  # 機台清單 = 所有 match 到的 machine 群組的聯集 → 未來新增 CH6 自動納入。
+  tag_dir_prefix: "Drivers.ModbusTcpNetwork."
   point_patterns:
     elec_kw:     'CH\.(?P<machine>\w+)\.points\.KW$'
     thermal_kw:  'BTU\.PROGRAM\.RF_(?P<machine>\w+)_KW$'
@@ -38,123 +26,19 @@ discovery:
     h_p:         'CH\.(?P<machine>\w+)\.points\.H_P$'
     l_p:         'CH\.(?P<machine>\w+)\.points\.L_P$'
     oa_t:        'PCD\.\w+\.points\.OA_T$'
+  required_per_machine: [elec_kw, thermal_kw, flow, chst, chrt, cwst, cwrt, h_p, l_p]
+  optional_per_machine: [cop]
+  required_global: [oa_t]
 
-  # §1.2 點位完整性
-  required_per_machine: [elec_kw, thermal_kw, chst, chrt, cwst, cwrt]
-  optional_per_machine: [flow, cop, h_p, l_p]
-  required_global:      [oa_t]
-
-# -----------------------------------------------------------------------------
-# §2 CSV 格式
-# -----------------------------------------------------------------------------
 csv:
   datetime_column: DateTime
   value_column: Value
   tag_column: TagName
   datetime_format: "%Y-%m-%d %H:%M:%S"
   encoding: utf-8
-  duplicate_policy: last         # 同一時間戳重複時保留哪一筆
+  duplicate_policy: last
 
-# -----------------------------------------------------------------------------
-# §3 取樣間隔推導與網格對齊
-# -----------------------------------------------------------------------------
 align:
-  # 容差 = grid_tolerance_intervals × 推導出的取樣間隔。
-  # ⚠️ 不可調小:規格實測 60 秒取樣的資料,0.25× 容差會留下 179,025 個 NaN,
-  #    1.0× 只剩 75 個。容差太緊等於自己製造缺值,再被誤判成停機。
   grid_tolerance_intervals: 1.0
-  # §3.4 健全性檢查:眾數與中位數比值須落在此區間,否則視為取樣間隔不穩定
   interval_sanity: {min_ratio: 0.8, max_ratio: 1.25}
-  # 真實中斷的判定:連續多少個網格點「所有欄位同時缺值」才算一段中斷
   gap_min_steps: 2
-
-# -----------------------------------------------------------------------------
-# §4 參數自動推導
-# -----------------------------------------------------------------------------
-params:
-  run_threshold:
-    source_role: elec_kw         # 以電功率判定運轉
-    min_gap_fraction: 0.10       # 最大間隙須佔最大值 10% 以上才可信
-    overrides: {}                # 例:{CH4: 10.5};留空表示一律走推導
-  interp_limit_window: 15min     # §4.3 內插上限:冷凝器+冷卻水迴路熱容時間常數約十餘分鐘
-  transient_window: 30min        # §6 步驟 6:啟停前後標記為暫態
-  steady:
-    window: 15min
-    quantile: 0.60               # §4.2 滾動標準差的百分位;規格實測保留率約 51%
-    roles: [cwst, thermal_kw]
-
-# -----------------------------------------------------------------------------
-# §5 資料清洗與正反向性
-# -----------------------------------------------------------------------------
-# -----------------------------------------------------------------------------
-# §6.1-6.2 清洗與缺值 —— 資料處理三原則(全流程一致,不可只在某一階段成立)
-#
-#   原則 A 分層不可逆性遞增
-#       raw   層:只做時間對齊,不動任何值
-#       clean 層:可以動值,但每一處修改都必須有對應旗標可回推
-#       下游各自決定要不要用(§6.2 的用途對照表)
-#
-#   原則 B 標記優先於刪除(§6.1 原文:「全部以布林旗標標記,不刪除」)
-#       把值改成 NaN 也是刪除。只有「該讀值在物理上不可能成立」才可清成 NaN,
-#       且必須同時留下 invalid_* 旗標;跨欄位的一致性違反(ΔT、壓力)只標記、不動值,
-#       因為不知道是哪一支感測器錯。
-#
-#   原則 C 補值不得以無效值為錨點
-#       內插的兩端必須是通過所有有效性檢查的值。這條是實測踩出來的:
-#       某次中斷後 BMS 回填 0,其中一列因為不是「全欄位皆 0」而躲過偵測,
-#       結果外氣溫度被線性內插成 27.5°C → 0°C,而且該區段被標為可訓練。
-# -----------------------------------------------------------------------------
-clean:
-  input_file: raw_1min.parquet
-  output_values: clean_1min.parquet
-  output_flags: flags_1min.parquet
-  # P4 相關性分析明令不使用清洗版:內插的合成值會人為提高相關係數。
-  # 移到子目錄,讓「P4 的輸入是哪一個」在檔案系統層級就一目了然。
-  values_subdir: p3
-  report_file: quality_report.json
-
-  # 值層清洗:只有「該讀值本身不可能成立」才清成 NaN
-  sentinel_abs_limit: 1.0e12     # int64 溢位/哨兵值(§6.1 實測 ±9.2e15)
-  cop_min: 0.0
-  cop_max: 20.0                  # §6.1;不同場站上限不同,高溫冰水系統可到 10 以上
-  # 溫度點位的 0.0 視為 BMS 的無效寫入(通訊異常回填 0),不是真實量測。
-  # 台南 2 月中午不會是 0°C;停機時的 0 也不是量測值。
-  zero_is_invalid_roles: [chst, chrt, cwst, cwrt, oa_t]
-  # 中斷邊界的保護步數:真實中斷前後這麼多步內若出現無效值,一併排除在錨點之外
-  gap_guard_steps: 5
-
-  # 只標記、不動值的一致性規則(不知道是哪一支感測器錯)
-  flow_low_fraction: 0.5         # flow < 0.5 x 運轉中位數
-  consistency_rules:
-    invalid_chw_dt:   {left: chrt, right: chst}   # 運轉中 chrt > chst
-    invalid_cw_dt:    {left: cwst, right: cwrt}   # 運轉中 cwst > cwrt
-    invalid_pressure: {left: h_p,  right: l_p}    # 運轉中 h_p  > l_p
-    invalid_lift:     {left: cwrt, right: chst}   # 運轉中 cwrt > chst (揚程為正)
-
-  # 補值:真實缺值與被清掉的無效值都補,但一律標記 is_imputed(§6.2)
-  impute_invalid: true
-
-  # analysis_ready = 運轉 & 穩態 & 無一致性違反 & 未補值 & 必要欄位齊全
-  # ⚠️ 必須排除補值列:補過的點必然看起來正常,異常偵測會抓不到(§6.2)
-  required_roles:   [elec_kw, thermal_kw, chst, chrt, cwst, cwrt, flow, h_p, l_p]
-  required_globals: [oa_t]
-
-# -----------------------------------------------------------------------------
-# §7 不變量(違反即 FAIL 中止)。允許少量違反者設比例上限,因為感測器雜訊會偶發違反。
-# -----------------------------------------------------------------------------
-invariants:
-  max_violation_rate:
-    invalid_chw_dt:   0.0      # 運轉中 chrt > chst,零容忍
-    invalid_cw_dt:    0.001    # 允許 0.1%
-    invalid_pressure: 0.0
-    invalid_lift:     0.001
-    invalid_thermal:  0.01     # 允許 1%
-    invalid_cop:      0.01
-  # 規格 §7 寫「停機時所有欄位為 0 或 NaN」,但這只對**可加總量**成立。
-  # 本場站實測:停機時 elec_kw 100% 為 0、thermal_kw 亦近乎 0,
-  # 但溫度與壓力仍回報殘留值(管內水溫 18-26°C、冷媒壓力平衡在 ~5 bar),
-  # 這是物理正確的,不是資料缺陷。把溫度納入檢查會 100% FAIL 而毫無意義。
-  zero_when_off_roles: [elec_kw, thermal_kw]
-  max_nonzero_when_off_rate: 0.01
-  # 停機時的流量讀值偏移(感測器零點漂移):超過此值只 WARN,不 FAIL
-  max_off_flow_offset: 1.0

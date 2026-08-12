@@ -1,65 +1,77 @@
-# Chiller MVP — 冰水主機資料前處理
+# Chiller MVP — 真實 BMS 資料相關性分析
 
-把 `raw/` 內的 BMS CSV 轉成可稽核的 1 分鐘資料集。**原始檔永遠不覆寫。**
-對應規格:`資料前處理開發規格_可重複套用版.md`
+本專案把冰水主機 BMS CSV 轉成可稽核的分析資料，完成相關性分析並以 Streamlit
+互動呈現。唯一現行規格是 [SPEC.md](SPEC.md)。
 
-## 資料處理三原則(全流程一致)
-
-| 原則 | 內容 |
-|---|---|
-| **A 分層不可逆性遞增** | `raw` 只做時間對齊、不動值;`clean` 可動值但每一處修改都有旗標可回推;下游各自決定要不要用 |
-| **B 標記優先於刪除** | 只有「該讀值本身不可能成立」才清成 NaN。跨欄位的一致性違反(ΔT、壓力、揚程)**只標記、不動值** —— 不知道是哪一支感測器錯 |
-| **C 補值不得以無效值為錨點** | 內插兩端必須通過所有有效性檢查 |
-
-門檻一律**由資料推導**,`config/preprocess.yaml` 只提供上下界與覆寫入口;
-程式中不得出現任何機台名稱、日期、筆數的字面值。
-
-## 執行順序
-
-```powershell
-cd C:\Users\2603099\Desktop\AIOps\chiller-mvp
-uv sync                                                # 首次或換機器時
-
-.\.venv\Scripts\python.exe -m scripts.p1_discover_load # 1 發現點位、載入、完整性檢查
-.\.venv\Scripts\python.exe -m scripts.p2_align_params  # 2 推導取樣間隔與門檻、網格對齊
-.\.venv\Scripts\python.exe -m scripts.p3_state_clean   # 3 狀態標記、清洗、§7 不變量
-.\.venv\Scripts\python.exe -m unittest discover -s tests
+```text
+真實 CSV → 時間對齊 → 必要清洗 → 相關性分析 → Dashboard
 ```
 
-每個階段的完整輸出自動存到 `outputs/logs/<script>.log`(固定檔名,每次覆寫)。
+## 核心規則
 
-## 輸出
+- 原始 CSV 永不覆寫。
+- 運轉判定只有 `elec_kw > 0`；不使用舊 P3 的推導門檻。
+- 不內插、不使用穩態旗標，也不讀取舊 P3 的 clean／flags 產物。
+- NaN、inf 與型別溢位哨兵不參與統計，其餘量測值原樣保留。
+- 相關性不等於因果；目前不交付預測模型。
+- 多元線性回歸是後續可選的解釋型分析，本版不實作。
 
-| 檔案 | 內容 |
-|---|---|
-| `data/raw_1min.parquet` | 305,277 × 21。**只做時間對齊**,值原封不動 |
-| `data/p3/clean_1min.parquet` | 值層。無效值已清成 NaN、短缺值已內插 |
-| `data/flags_1min.parquet` | 旗標層,73 欄。以 `timestamp` 索引 join |
-| `artifacts/derived_params.json` | 推導出的取樣間隔、容差、運轉門檻、穩態門檻 |
-| `artifacts/quality_report.json` | 清洗統計 + §7 不變量逐項結果 |
-| `outputs/PREPROCESS_LOG.md` | **決策日誌**:為什麼這樣做、哪些是規格沒寫由我判斷的 |
+## 安裝
 
-檔名中的 `1min` 是推導出來的取樣間隔,不是寫死的。
+需要 Python 3.12 以上；目前以 Python 3.14.6 驗證。
 
-### 旗標層四類
+```powershell
+cd C:\path\to\chiller-mvp
+uv sync
+```
 
-| 前綴 | 用途 |
-|---|---|
-| `gap.*` | 真實通訊中斷(在清洗**之前**記錄,補值不會抹掉) |
-| `imputed.<欄>` / `cell_invalid.<欄>` | 逐欄追溯值層的每一次修改 |
-| `<機台>.is_run / is_gap / is_transient / is_steady` | 運轉狀態 |
-| `<機台>.invalid_*` / `flow_low` | §6.1 逐條清洗規則 |
+## 完整執行
 
-## 建模前的重要提醒
+```powershell
+# 1. 盤點點位與原始 CSV
+uv run python -m scripts.p1_discover_load
 
-**用 `<機台>.analysis_ready` 篩選,不要用 `is_steady`。** 前者額外排除了補值列與
-一致性違反列。理由(規格 §6.2):補過的點是「用鄰居猜」出來的,必然看起來正常,
-而異常偵測要找的正是「跟鄰居不一樣的地方」——不排除等於先把要找的東西抹掉。
+# 2. 對齊共同時間網格，產生 data/raw_1min.parquet
+uv run python -m scripts.p2_align
 
-其餘:
+# 3. 只保留運轉機台並做結構清洗，產生 data/analysis_1min.parquet
+uv run python -m scripts.prepare_analysis
 
-1. 依時間切分 train / validation / test,禁止隨機打散。
-2. 預測 `elec_kw` 或 `thermal_kw` 時排除 `cop`(與 `thermal_kw / elec_kw` 有代數關係)。
-3. scaler、補值器、特徵選擇只能在 training split 上 fit。
-4. 依機台各自篩選,不要把另一台停機誤當成缺值異常。
-5. `CH4.flow` 停機時有 −2.74 的零點漂移,做熱平衡驗證前需先扣除。
+# 4. 完整相關性分析、圖表、verdict 與報告
+uv run python -m scripts.p4_correlation
+
+# 5. 測試
+uv run python -m unittest discover -s tests -v
+
+# 6. 互動式 Dashboard
+uv run streamlit run dashboard/app.py
+```
+
+每個批次入口的完整終端輸出會覆寫到 `outputs/logs/<入口名稱>.log`。
+
+## 主要資料與輸出
+
+| 路徑 | 說明 | 版控 |
+|---|---|---|
+| `raw/` | 真實 BMS CSV | 不進 Git |
+| `data/raw_1min.parquet` | 只做時間對齊的寬表 | 不進 Git |
+| `data/analysis_1min.parquet` | `machine` + 10 個分析變數；無內插 | 不進 Git |
+| `artifacts/alignment_report.json` | 取樣間隔、網格與中斷統計 | 不進 Git |
+| `artifacts/analysis_quality.json` | 篩選漏斗、缺值與一致性觀察 | 不進 Git |
+| `outputs/tables/` | 各方法 CSV 與 45 列 verdict | 可重建，不進 Git |
+| `outputs/figures/` | heatmap、lag、partial 等圖 | 可重建，不進 Git |
+| `outputs/CORRELATION_REPORT.md` | 自動產生的中文主報告 | 進 Git |
+| `outputs/IMPLEMENTATION_LOG.md` | 開發決策與驗收紀錄 | 進 Git |
+
+## 分析內容
+
+- Pearson／Spearman 與頻率敏感度
+- Lag correlation
+- Partial correlation 與 `cwrt × machine` 分箱驗證
+- Mutual Information
+- VIF 與條件數
+- 分機台、月份 × 機台、`cwrt` 區間 × 機台
+- 有效樣本數與 stationary block bootstrap 信賴區間
+- 每個變數配對的 verdict
+
+Dashboard 與批次分析共用 `src/analysis/`，不複製統計公式。

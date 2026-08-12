@@ -1,20 +1,20 @@
-"""P4 §6.3 偏相關 —— 本階段最關鍵的一步。
+"""SPEC.md §6.3 偏相關與分箱交叉驗證。
 
-原始相關會把「透過第三個變數的間接效果」算進去。實測外氣溫與耗電的 +0.80,
-控制冷卻水進水溫後掉到 +0.00 —— 外氣溫不直接影響主機,而是透過冷卻水塔間接影響。
+原始相關會把透過第三個變數的間接效果算進去；本模組用最小平方殘差與分箱法提供
+兩種控制方式，但不把統計控制解讀為因果辨識。
 
 **純 numpy 實作,不引入 pingouin。** 偏相關就是「以最小平方剝除共變量後的殘差相關」,
-與 pingouin.partial_corr 等價(規格實測差 2e-14)。少一個套件也少一個 wheel 相容性風險。
+    與標準殘差偏相關定義等價，且不需要增加另一個統計套件。
 
-兩件規格沒寫、由實作決定的事:
+兩個必要的實作細節：
 
 1. **共變量含 x 或 y 時自動剝除。** config 的 covariates 是 [cwrt, machine],
    但 elec_kw~cwrt 這個配對本身就含 cwrt —— 無法控制自己。
    自動拿掉同名者(此例只剩 machine),並在輸出表加 covars_used 欄記錄實際用了什麼,
    否則讀者會以為每一列的控制條件都一樣。
 
-2. **machine 一律 dummy 編碼後納入。** CH5 只在 6/17-7/24 運轉,機台身分幾乎等同
-   「夏季」;不控制會讓 elec_kw~flow 從 +0.239 虛增為 +0.536(陷阱 #5)。
+2. **machine 一律 dummy 編碼後納入。** 不同機台可能只涵蓋部分季節或負載區間；
+   若不控制機台身分，跨機台與季節差異可能被誤認為變數間的直接關聯。
 """
 
 from __future__ import annotations
@@ -32,7 +32,8 @@ def machine_dummies(df: pd.DataFrame) -> pd.DataFrame:
     """machine 的 dummy 編碼,丟掉第一類避免與截距共線。"""
     d = pd.get_dummies(df[MACHINE_COL].astype("string"), prefix="mach",
                        drop_first=True, dtype=float)
-    return d.set_index(df.index)
+    d.index = df.index
+    return d
 
 
 def _residual(v: np.ndarray, A: np.ndarray) -> np.ndarray:
@@ -146,10 +147,12 @@ def binned_corr(df: pd.DataFrame, x: str, y: str, bin_col: str,
         if len(g) < min_per_bin:
             continue
         r = float(g[x].corr(g[y]))
-        if not np.isfinite(r) or abs(r) >= 1.0:
+        if not np.isfinite(r):
             continue
         rows.append({"bin": str(b), "n": len(g), "r": r})
-        zs.append(np.arctanh(r))
+        # 完全相關是合法結果；只在 Fisher z 轉換時避開無限大，不能丟掉整個分箱。
+        bounded = float(np.clip(r, -1.0 + 1e-12, 1.0 - 1e-12))
+        zs.append(np.arctanh(bounded))
         ws.append(len(g) - 3)
     if not zs:
         return BinnedResult(float("nan"), len(d), 0, pd.DataFrame(rows))
@@ -157,10 +160,17 @@ def binned_corr(df: pd.DataFrame, x: str, y: str, bin_col: str,
     return BinnedResult(float(np.tanh(z)), len(d), len(zs), pd.DataFrame(rows))
 
 
-def cross_validate(pf_data: pd.DataFrame, table: pd.DataFrame, bin_col: str,
-                   cfg: dict, tol: float = 0.15) -> pd.DataFrame:
+def cross_validate(
+    pf_data: pd.DataFrame,
+    table: pd.DataFrame,
+    bin_col: str,
+    cfg: dict,
+    tol: float | None = None,
+) -> pd.DataFrame:
     """對每個配對同時給偏相關與分箱相關,標出兩法不一致者。"""
     s = cfg["stratify"]
+    if tol is None:
+        tol = float(cfg["correlation"]["binned_agreement_tolerance"])
     lo, hi = s["cwrt_bin_range"]
     edges = np.arange(lo, hi + s["cwrt_bin_width"], s["cwrt_bin_width"])
     out = []
@@ -168,7 +178,14 @@ def cross_validate(pf_data: pd.DataFrame, table: pd.DataFrame, bin_col: str,
         if bin_col in (r.var_x, r.var_y):
             out.append({"binned_r": np.nan, "n_bins": 0, "agree": None})
             continue
-        b = binned_corr(pf_data, r.var_x, r.var_y, bin_col, edges)
+        b = binned_corr(
+            pf_data,
+            r.var_x,
+            r.var_y,
+            bin_col,
+            edges,
+            min_per_bin=int(s["min_rows"]),
+        )
         agree = (np.isfinite(r.partial_r) and np.isfinite(b.r_pooled)
                  and abs(r.partial_r - b.r_pooled) <= tol)
         out.append({"binned_r": b.r_pooled, "n_bins": b.n_bins_used,

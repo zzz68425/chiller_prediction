@@ -1,663 +1,207 @@
-# 冰水主機資料分析 — 現行規格
+# 冰水主機資料分析系統 — 現行規格
 
-> **這份是專案的唯一規格。** 由兩份原始文件合併改寫,只保留**目前實際在做的**:
-> `資料前處理開發規格_可重複套用版.md`(P1–P3)與 `P4_相關性分析開發規格_最終版.md`(P4)。
->
-> 合併的直接動機:兩份文件章節編號會撞號 —— `§4.2` 在前者是「穩態判定用百分位」、
-> 在後者是「篩選:僅結構判定」。本檔統一編號,程式碼的 `§x.y` 註解一律指向這裡。
->
-> 已作廢:上述兩份原始文件、`P4_相關性分析規格_免門檻版.md`、`chiller_mvp_spec.md`(模擬器版)。
-> 決策過程見 `outputs/PREPROCESS_LOG.md` 與 `outputs/CORRELATION_LOG.md`。
+> 本檔是專案唯一有效規格。舊的前處理、P3 清洗與原始 P4 文件只保留歷史參考價值，
+> 不得再作為程式行為的依據。
 
----
+## 1. 最終目的
 
-## 1. 專案目標與現況
+專案以真實 BMS 匯出資料建立一條可重複執行、可稽核的流程：
 
-**最終目的**:回答「這個冰水系統的能耗由什麼主導、哪些關係是真的、還需要哪些資料」,
-產出一份可與 mentor 討論的分析。
-
-原規劃是「預測 → 異常偵測 → 最佳化」。真實資料到手後**最佳化不可行**,三個決策變數全部不可用:
-
-| 原定決策變數 | 實際狀況 |
-|---|---|
-| 主機運轉台數 | 兩台**從不同時運轉**,恆為 1 台 |
-| 冰水供水溫度 | 固定約 14.1°C,變異係數 1.77% |
-| 冷卻水溫度 | 有變異,但**缺水塔功率**,算不出調整代價 |
-
-因此範圍縮到**前處理 + 相關性分析**。
-
-### 1.1 完整成果:四個步驟
-
-```
-讀資料  →  清洗  →  分析 value 相關性  →  動態呈現
+```text
+讀取真實資料 → 時間對齊與必要清洗 → value 相關性分析 → Streamlit 動態呈現
 ```
 
-| 步驟 | 由誰做 | 狀態 |
-|---|---|---|
-| **1 讀資料** | P1 `discover` + `load` | ✅ 完成 |
-| **2 清洗** | P2 網格對齊(修時間戳漂移)+ P4 `prepare` 結構篩選(停機列、哨兵值) | ✅ 完成 |
-| **3 分析** | P4 `basic` / `lag` / `partial` ✅ · `nonlinear` / `collinear` / `stratify` / `uncertainty` / `verdict` ⬜ | 5/9 |
-| **4 動態呈現** | P5 Streamlit 互動探索 | ⬜ 待辦 |
+本專案不交付預測模型、異常偵測或最佳化。原因是目前缺少 HPC 排程、冷卻水塔頻率、
+濕球溫度等重要控制變數，將現有資料包裝成預測結果會誇大資料可支持的結論。
 
-> **「清洗」這一步不需要 P3。** P2 的網格對齊修掉時間戳漂移(否則憑空生出 350 次假啟停),
-> P4 的結構篩選排除停機列與哨兵值。P3 做的是**值層**清洗(`cop_max`、內插、穩態旗標),
-> 那些產物的唯一消費者是預測模型 —— 見 §1.2。
+多元線性回歸可在後續評估後加入，但定位為**解釋型統計**，不是預測模型，也不能直接
+宣稱因果。現階段只保留可擴充的模組邊界，不實作模型公式。
 
-### 1.2 已取消:P3 值層清洗與預測建模
+## 2. 現行流程
 
-**拿不到 HPC 排程資料** —— `thermal_kw` 的變異無法由任何現有變數解釋,
-建出來的預測模型會被認為不準。預測既然不可行,P3 的產物(`clean_1min`、`flags_1min`、
-`analysis_ready`、`is_imputed`)就沒有消費者:相關分析用 pairwise dropna 就夠,
-而且**刻意不要**內插值(合成值會人為提高相關係數,§6.2)。
-
-⚠️ **但物理範圍檢查要另外處理。** P3 的 18 項不變量裡有四條是感測器故障的唯一防線
-(`chrt > chst`、`cwst > cwrt`、`h_p > l_p`、`cwrt > chst`)——那些不是預測,是資料驗證。
-處置方式另行討論,門檻範圍將定義在 `config/ranges.yaml`。
-
-### 1.3 不做的事
-
-預測模型、異常偵測、最佳化、冷媒飽和溫度換算、**衍生欄位**。
-迴歸只在計算偏相關時作為工具,不作為預測模型交付。
-
----
-
-## 2. 資料
-
-### 2.1 來源
-
-```
-raw/<群組>/Drivers.ModbusTcpNetwork.<TagName>/<TagName>_part<N>.csv
-```
-
-```csv
-DateTime,Value,TagName,DisplayName
-2026-01-01 00:00:37,35.9,Drivers.ModbusTcpNetwork.CH.CH4.points.KW,KW
-```
-
-本批:21 個點位 × 5 個 part 檔,2026-01-01 ～ 2026-07-31(212 天),每點位 305,197 筆。
-
-> 目錄層數**不假設**。原始資料是 `raw/CH4/CH4/<TagDir>/`(多包一層),已扁平化,
-> 但 `discover.py` 用 `rglob` 找「直接含 CSV 的葉目錄」,兩種結構都吃得下。
-
-### 2.2 ⚠️ 陷阱一:兩個 KW
-
-| 角色 | TagName 樣式 | 意義 |
-|---|---|---|
-| `elec_kw` | `CH.<機台>.points.KW` | **電功率**(耗電) |
-| `thermal_kw` | `BTU.PROGRAM.RF_<機台>_KW` | **熱功率**(冷凍能力) |
-
-**變數命名一律用全名,禁止使用 `kw`。** 搞混會讓整份分析錯誤且不報錯。
-
-### 2.3 點位識別
-
-以正規表達式從 TagName 萃取角色與機台,不比對完整字串。
-**機台清單 = 所有 match 到的 `machine` 群組的聯集** —— 未來新增 CH6 會自動納入。
-樣式定義在 `config/preprocess.yaml` 的 `discovery.point_patterns`。
-
-必要點位 `[elec_kw, thermal_kw, chst, chrt, cwst, cwrt]` 缺 → **FAIL**;
-選配 `[flow, cop, h_p, l_p]` 缺 → WARN;全場必要 `[oa_t]`。
-**未識別的 TagName 一律 WARN 並列出**,不可靜默忽略。
-
-### 2.4 分析變數(P4)
-
-10 個原始量測欄位,45 個配對。`cop` 與所有衍生欄位都不進矩陣(理由見 §6.1)。
-
-| 欄位 | 意義 | 推斷單位 |
-|---|---|---|
-| `elec_kw` | 主機耗電 | kW |
-| `thermal_kw` | 冷凍能力 | kW |
-| `flow` | 冰水流量 | m³/h ⚠️ 未確認 |
-| `chst` / `chrt` | 冰水供 / 回水溫 | °C |
-| `cwst` / `cwrt` | 冷卻水出 / 進水溫 | °C |
-| `h_p` / `l_p` | 冷媒高 / 低壓 | bar ⚠️ 錶壓或絕對壓未確認 |
-| `oa_t` | 外氣乾球溫度 | °C |
-
----
-
-## 3. 設計原則
-
-### 3.1 發現 > 寫死
-
-機台名稱、點位清單、時間範圍一律從目錄結構與資料本身推導。
-**程式中不得出現任何機台名稱、日期、筆數的字面值。**
-
-### 3.2 推導 > 常數
-
-| 參數 | 推導方式 | 本批結果 |
-|---|---|---|
-| 取樣間隔 | 相鄰時間差的眾數 | 60 秒 |
-| 對齊容差 | 1 × 取樣間隔 | 60 秒 |
-| 運轉判定門檻 | 排序值的最大間隙中點 | CH4 10.55 / CH5 21.45 |
-| 穩態門檻 | 滾動標準差的百分位(**只在運轉中取樣**) | 見 §5.3 |
-| 內插上限 | 15 分鐘 ÷ 取樣間隔 | 15 步 |
-
-### 3.3 不變量 vs 參考輪廓
-
-| 層級 | 內容 | 違反時 |
-|---|---|---|
-| **不變量** | 物理與邏輯上永遠成立的約束 | **FAIL,中止** |
-| **參考輪廓** | 上一批資料的統計特徵 | **WARN,繼續執行並記錄** |
-
-「運轉率 82.5%」不是不變量;「運轉中 `chrt > chst`」才是。
-
-### 3.4 資料處理三原則(P3 值層)
-
-| 原則 | 內容 |
-|---|---|
-| **A 分層不可逆性遞增** | `raw` 只做時間對齊、不動值;`clean` 可動值但每一處修改都有旗標可回推 |
-| **B 標記優先於刪除** | 只有「該讀值本身不可能成立」才清成 NaN。跨欄位的一致性違反(ΔT、壓力、揚程)**只標記、不動值** —— 不知道是哪一支感測器錯 |
-| **C 補值不得以無效值為錨點** | 內插兩端必須通過所有有效性檢查 |
-
-### 3.5 P4 的免門檻原則
-
-P4 只認兩種無效:**`elec_kw == 0`(停機)** 與**結構性無效**(非有限值、int64 溢位)。
-不套用 P3 的任何值層門檻(`cop_max`、`flow_low_fraction`、穩態百分位、內插上限)。
-
-**代價已量化**:929 筆運轉中 `thermal_kw = 0` 加 2 筆負值(佔 0.30%)會原封不動進入相關矩陣。
-換來的是「所有篩選都是結構判定」這個站得住的立論。
-
----
-
-## 4. P1–P2 前處理:載入與對齊
-
-### 4.1 ⚠️ 陷阱二:時間戳漂移
-
-BMS 寫入時間會漂移數秒。本批實測 **29.46% 的相鄰間隔不等於 60 秒**,
-分布 `{60s: 215271, 61s: 42927, 59s: 42369, 58s: 1652, 62s: 1470}`,
-秒數從 `:37` 走到 `:46` 且中途繞過 0/59 交界不止一次。
-
-**錯誤做法**:`raw.resample('1min').first()` —— 無條件捨去到整分,造成一個桶擠兩筆、
-隔壁桶變空。每個假 NaN 讓 `NaN > threshold` 回傳 False → 被判成停機 →
-**憑空生出約 350 次啟停**,看起來像嚴重 hunting,實際上機組一次都沒停。
-
-**正確做法**:
-
-```python
-interval = infer_interval(timestamps)        # 眾數 + 健全性檢查
-grid = date_range(t0.floor(interval), t1.ceil(interval), freq=interval)
-df = s.reindex(grid, method='nearest', tolerance=interval)
-```
-
-**容差必須是一個完整取樣間隔**,實測敏感度:
-
-| 容差 | 殘餘 NaN |
-|---|---|
-| 0.25× | 179,026 |
-| 0.50× | 241 |
-| 0.75× | 77 |
-| **1.00×** | **76** ✅ |
-
-### 4.2 取樣間隔推導
-
-取相鄰時間差的眾數,並檢查眾數與中位數比值落在 (0.8, 1.25),否則視為不穩定並拋錯 ——
-需人工確認而非硬算下去。**不同點位推出不同間隔要 WARN。**
-
-### 4.3 運轉門檻推導
-
-停機時電功率為 0、運轉時有明確下限,分布是嚴格雙峰:
-
-| 機台 | 最大間隙 | 間隙佔比 | 推導門檻 | 運轉率 |
-|---|---|---|---|---|
-| CH4 | 0.00 → 21.10 | 17.5% | 10.550 | 82.52% |
-| CH5 | 0.00 → 42.90 | 35.7% | 21.450 | 17.45% |
-
-間隙寬度須佔最大值 10% 以上才可信,否則拋錯要求人工指定。
-
-> **P4 不用這個門檻。** 0 與最小運轉值之間**沒有任何一筆資料**,
-> 所以 `elec_kw > 0` 與推導門檻的篩選結果**差 0 筆**,P4 直接用 `> 0`(§3.5)。
-
-### 4.4 真實中斷
-
-定義為「**所有欄位同時缺值**」。單一欄位缺值不算中斷,分開統計才看得出差別。
-
-| 時間 | 長度 |
-|---|---|
-| 2026-07-11 18:42 – 19:49 | 68 分鐘 |
-| 2026-02-25 11:53 – 11:59 | 7 分鐘 |
-
-合計 75 步 = 0.0246%,完整度 99.975%。
-
----
-
-## 5. P3 前處理:狀態標記與清洗　**【已取消】**
-
-> **本章已從流程中移除(§1.2)。** 保留為紀錄,理由有二:
-> (1) §5.2–5.3 記錄的兩個陷阱是實測踩出來的,換批資料或日後恢復建模時仍然有效;
-> (2) §5.4 的觀測事實(停機時溫度壓力仍回報殘留值)是 §6.2 的立論基礎,不可刪。
->
-> 程式碼 `state.py` / `clean.py` / `invariants.py` 暫留,待物理範圍檢查的處置討論後再定。
-
-### 5.1 值層 vs 旗標層的界線
-
-**清成 NaN(值層)**:哨兵值/非有限值、溫度點位寫 0.0、運轉中 `thermal_kw <= 0`、
-COP 超出 `[0, 20]`、全零列、中斷邊界保護。
-
-**只標記(旗標層)**:`invalid_chw_dt`、`invalid_cw_dt`、`invalid_pressure`、
-`invalid_lift`、`flow_low`。
-
-### 5.2 ⚠️ 陷阱三:補值的錨點必須有效
-
-實測踩到的情境:2026-02-25 通訊中斷後 BMS 連寫三列 0,其中一列因為
-「不是全欄位皆 0」而躲過偵測,`oa_t = 0.0` 存活並成為內插錨點 ——
-**2 月中午的外氣溫度被線性內插成 27.5°C → 0°C**,且該區段被標為可訓練。
-
-處理:溫度點位的 `0.0` 視為 BMS 無效寫入;中斷前後 5 步內的無效值一併排除在錨點之外。
-**補值後一律標記 `is_imputed`**,`analysis_ready` 必須排除補值列 ——
-補過的點是「用鄰居猜」出來的,必然看起來正常。
-
-### 5.3 ⚠️ 陷阱四:穩態百分位只能在運轉中取樣
-
-原始規格對**全期間**的滾動標準差取百分位。套在本批資料:
-
-| 欄位 | 只取運轉中 | 全期間 |
-|---|---|---|
-| CH4.cwst | 0.0775 | 0.0655 |
-| CH4.thermal_kw | 22.90 | 13.84 |
-| CH5.cwst | 0.1309 | 0.0458 |
-| **CH5.thermal_kw** | **58.59** | **0.0000** |
-
-CH5 只運轉 17.45%,停機時訊號是常數、滾動標準差恆為 0,於是 0 佔掉分布的 82%,
-**任何 ≤0.82 的百分位都會落在 0** → 門檻變成「標準差必須恰好等於 0」→ 穩態判定全滅。
-
-**通則:低運轉率的機台會讓任何以全期間分布為基礎的統計量退化。**
-
-### 5.4 不變量(FAIL,18 項全部通過)
-
-```
-□ 時間索引嚴格遞增、無重複        □ 網格等間隔
-□ NaN 只出現在真實中斷區段        □ 運轉中 chrt > chst        (零容忍)
-□ 運轉中 cwst > cwrt   (< 0.1%)   □ 運轉中 h_p  > l_p         (零容忍)
-□ 運轉中 cwrt > chst   (< 0.1%)   □ 運轉中 thermal_kw > 0     (< 1%)
-□ 運轉中 COP 在範圍內  (< 1%)     □ n_running 為非負整數
-□ 停機時「可加總量」為 0 或 NaN   (< 1%)
-```
-
-> **⚠️ 最後一條的範圍被縮小了。** 原始規格寫「停機時**所有欄位**為 0 或 NaN」,
-> 但實測:停機時 `elec_kw` 100% 為 0、`thermal_kw` 亦近乎 0,
-> **溫度與壓力仍回報殘留值**(管內水溫 18–26°C、冷媒壓力平衡在 ~5 bar)——
-> 那是物理正確的,不是資料缺陷。照字面實作會 100% FAIL 而毫無資訊量。
-> 檢查範圍由 `invariants.zero_when_off_roles` 指定,預設 `[elec_kw, thermal_kw]`。
-
-**這個觀測事實同時是 P4 排除停機列的根本理由(§6.2)。** 同一個事實,兩個階段各自導出不同做法。
-
----
-
-## 6. P4 相關性分析
-
-### 6.1 為什麼不做衍生欄位
-
-溫差、比值這類欄位是原始欄位的線性組合或代數變換,矩陣裡已有原始欄位,
-加入不會有新資訊,反而製造**代數恆等式造成的假強相關**:
-
-| 配對 | r | 原因 |
-|---|---|---|
-| `press_ratio ~ h_p` | +0.997 | ratio 的分子就是 h_p |
-| `kwrt ~ cop_calc` | −0.976 | `kwrt = 3.5169/cop` |
-| `q_reject ~ thermal_kw` | +0.919 | q_reject 是它加上 elec_kw |
-| `dt_cw ~ cwst` | +0.902 | dt_cw 是 cwst 減 cwrt |
-
-這些會排到矩陣最前面,淹沒真正的發現。
-
-**`cop` 也不進矩陣**,三個理由:
-
-1. **它是代數衍生量**,分子分母都已在矩陣裡。納入會產生由構造決定的強相關:
-   `cop_calc ~ elec_kw` 在 CH4 是 **−0.938**、BMS 回報的 `cop ~ elec_kw` 是 **−0.825** ——
-   會排進前五名,但什麼物理都沒說,只是「分母變大,比值變小」。
-2. **無新增資訊**(至少在 CH4):BMS 回報值與手算 `thermal_kw / elec_kw` 的 Spearman = **+0.938**。
-3. **它本身不乾淨**:
-
-   | | CH4 | CH5 |
-   |---|---|---|
-   | 運轉中值域 | −252 ～ 412 | 0 ～ **3,810** |
-   | 超出 `[0, 20]` | 653 筆 | 361 筆 |
-   | 與手算 COP 的 Pearson | +0.866 | **+0.049** |
-
-   最後一列值得單獨記:**CH5 的 BMS COP 與手算 COP 幾乎完全不相關**(Spearman 也只有 +0.435),
-   代表 BMS 內部在 CH5 上用了不同來源或該點位有故障。這是要寫進報告「資料缺口」的品質問題。
-
-   > P1 報告的 `CH5.cop` int64 溢位(±9.22e15)**全部落在停機期**;
-   > 運轉中的非有限/哨兵值是 0 筆。P4 排除停機列後根本看不到 —— 這也是 §3.5
-   > 「免門檻在這批資料上完全沒有代價」的來源之一。
-
-`cop` 留在資料中,只是不進分析。
-
-### 6.2 ⚠️ 陷阱五:停機列必須整台排除
-
-「其他欄位會歸零」的假設是錯的 —— 只有電功率與冷凍能力歸零,
-溫度壓力仍持續讀值(管內滯留水溫、冷媒均壓值)。
-BMS 畫面可佐證:CH5 顯示「已停止」時,「冰水出水溫度5」仍顯示 16.7°C。
-
-**不濾掉這 53,286 筆會嚴重污染整個矩陣。**
-
-### 6.3 廠級合併
-
-兩台從不同時運轉,取「當時在跑的那台」壓成一組欄位:
-
-| 狀態 | 筆數 |
-|---|---|
-| CH4 在跑 | 251,915 |
-| CH5 在跑 | 53,280 |
-| **兩台都跑** | **0** |
-| 兩台都停(含 NaN) | 82 |
-| **可用** | **305,195** |
-
-**必須 assert 輪流運轉假設。** 若策略改成兩台並聯,合併邏輯只會取第一個 match,
-**第二台的功率憑空消失,而數值看起來完全合理** —— 最難察覺的錯誤類型。
-
-### 6.4 ⚠️ 陷阱六:降頻單位是 (時間桶, 機台)
-
-跨越機台切換的桶若直接對整桶取平均,會產生不存在的運轉狀態:
-
-| 桶 09:15–09:29 | CH4 | CH5 | 直接平均 |
+| 階段 | 入口 | 輸入 | 輸出 |
 |---|---|---|---|
-| 分鐘數 | 4 | 11 | — |
-| `elec_kw` | 103.4 | 42.9 | **71.6** ← 不存在 |
-| `h_p` | 8.4 | 6.8 | **7.73** ← 兩個不同感測器 |
-
-用 `groupby(['bucket','machine'])` 自動拆成兩筆,不需要特殊處理分支。
-
-同時輸出 `n_samples` 與 `completeness`,三個用途:**過濾**(`completeness < 0.5`)、
-**診斷**(換批資料時不完整桶暴增即代表通訊劣化)、**加權**(可選)。
-兩欄必須保留在輸出中,不只用來過濾。
-
-本批 10 個不完整桶,四種成因(全部由 raw 直接推導,不需要旗標層):
-`machine_switch` 4、`comm_gap` 3、`plant_off` 2、`record_boundary` 1。
-
-### 6.5 ⚠️ 陷阱七:`machine` 必須當控制變數
-
-CH5 只在 6/17–7/24 運轉,**機台身分幾乎等同於「夏季」**:
-
-| 變數 | 與 `machine == CH5` 的相關 |
-|---|---|
-| **`flow`** | **+0.920** |
-| `cwrt` | +0.534 |
-| `h_p` | +0.506 |
-| `oa_t` | +0.440 |
-
-不控制的後果:`elec_kw ~ flow` 從 +0.239 虛增為 **+0.536** ——
-那其實在說「CH5 流量比較高,而且 CH5 比較耗電(因為夏天)」。
-
-**所有相關計算的共變量預設包含 `machine` 的 dummy 編碼。**
-
-### 6.6 頻率掃描
-
-相關係數會隨時間尺度**系統性變化**。兩個效應在拉扯:平均化濾掉高頻雜訊讓真實關係浮現,
-但有效樣本數同時崩塌。因此不能只選一個頻率。
-
-主頻率 **15 分鐘**,掃描 `[1min, 5min, 15min, 30min, 1h, 6h]`。
-選 15 分鐘的依據:匹配系統熱慣性、涵蓋實測相位差(4 分鐘與 24 分鐘)。
-**每個頻率都要重新分桶並重算 `n_samples`。**
-
-### 6.7 統計前提
-
-$$n_{\text{eff}} = n \cdot \frac{1 - \rho_x \rho_y}{1 + \rho_x \rho_y}$$
-
-- **不報告 p 值。** 25 萬筆下 p 值只反映樣本多(r=0.050 的 p 值是 5.5×10⁻¹⁴⁰)
-- **不報告 R²。** 平方後方向資訊消失:`+0.93` 與 `−0.93` 的 R² 同為 0.865
-- **改報告效果量與 block bootstrap 信賴區間**
-
-判讀分級(呈現時的敘述,非資料篩選):
-
-| \|r\| | 強度 | 敘述 |
-|---|---|---|
-| > 0.8 | 強 | 「強正/反相關」 |
-| 0.5 – 0.8 | 中等 | 「中度正/反相關」 |
-| 0.3 – 0.5 | 弱 | 「弱相關,可能為混淆效果」 |
-| **< 0.3** | 忽略 | **不敘述方向**,標為中性 |
-
-> **⚠️ `n_eff` 是並列旗標,不是排他類別。** 原始規格把 `insufficient` 排在判定的第一順位,
-> 但 `n_eff` 懲罰的正好是平滑、強耦合的變數(`cwrt` 自相關 1.00),
-> 會讓 `cwst~cwrt`(0.9997)、`h_p~cwst`(0.994)在主頻率就被判不可用,主結論寫不進報告。
-> `n_eff` 是**精度**問題不是**存在性**問題,應由 bootstrap CI 呈現。
-> 改為 `n_eff_low` 布林欄,關係照常判定。
-
-### 6.8 六種方法
-
-每一步都在檢驗符號是不是真的。全部控制 `machine`。
-
-| 方法 | 要點 |
-|---|---|
-| **Pearson / Spearman** | **優先看 Spearman**(`l_p` 僅 10 個相異值、50.2% 集中在同一值,Pearson 對量化與離群值敏感)。輸出 `\|Spearman − Pearson\| > 0.15` 的配對 |
-| **落後相關** | 1 分鐘資料掃描 0–60 分鐘。**只在「同機台、連續無中斷」的區段內配對** —— 直接 shift 會跨機台切換與通訊中斷 |
-| **偏相關** | 純 numpy(最小平方剝除共變量後的殘差相關),與 pingouin 等價。共變量含 x 或 y 時**自動剝除同名者**並記錄 `covars_used` |
-| **分箱交叉驗證** | 第二種控制法:`cwrt 分箱 × machine` 內各算一次,Fisher z 依 (n−3) 加權合併。兩法一致才代表「控制住了」 |
-| **互資訊** | `sklearn.mutual_info_regression`。不用距離相關(與互資訊的排序相關 0.829,留一個即可) |
-| **VIF** | 相關矩陣反矩陣的對角線,不需要 statsmodels |
-| **Block bootstrap** | `arch.StationaryBootstrap`,`block_size` = 一天的步數。一般 bootstrap 會打散時間結構 |
-
-### 6.9 方向穩健性判定表(主要交付物)
-
-一列一配對(45 列),`freq` 欄填 primary;各頻率明細另存 `sensitivity_resample.csv`。
-
-**判定規則(依序判斷,先中者為準):**
-
-| verdict | 條件 |
-|---|---|
-| `lag_hidden` | lag0 \|r\| < 0.3 **且** lagged \|r\| ≥ 2× lag0 \|r\| **且** lagged \|r\| ≥ 0.15 |
-| `negligible` | 所有算法 \|r\| < 0.3 |
-| `sign_unstable` | 各算法符號不一致 |
-| `indirect` | 原始 \|r\| ≥ 0.3 但偏相關 \|r\| < 0.15 |
-| `nonlinear` | \|Pearson\| < 0.3 但互資訊排名前 50% |
-| `scale_dependent` | 符號一致但 `scale_range` > 0.3 |
-| `robust` | 四法符號一致、偏相關 \|r\| ≥ 0.3、CI 不跨 0 |
-
-並列旗標(不是類別):`n_eff_low`、`direction_identifiable`、`collinear_with_covar`。
-
-> **⚠️ `lag_hidden` 改用相對提升。** 原始規格的「lagged \|r\| ≥ 0.3」連它自己的範例都不滿足
-> (lagged r 只有 0.245),而且會先被 `negligible` 攔截。
-> 絕對下限 0.15 是必要的 —— 只看增益比會被分母趨近零的配對灌爆(0.002 → 0.072 也是 36 倍)。
-
-**只有 `robust` 才能在報告中直接敘述為「正相關」或「反相關」。**
-
----
-
-## 7. 已知的資料特性(解讀時必須考慮)
-
-| # | 特性 | 影響 |
-|---|---|---|
-| 1 | **`cwst ~ cwrt` = 0.9998** | 實質同一支溫度。控制 `cwrt` 時線性偏相關會**過度剝除** `cwst`,殘差接近純雜訊。12 個兩法不一致的配對 **100%** 涉及與共變量近乎共線的變數 |
-| 2 | **`thermal_kw` / `chst` 是塊狀訊號** | 中位連續不變長度 3 分鐘,自相關在 lag 3–6 轉負、lag 8–9 回升 → **8–9 分鐘的週期結構**,不是熱慣性。落後相關的單一 lag 尖峰不可直接當熱慣性證據;互資訊對量化訊號同樣敏感 |
-| 3 | **落後方向多半不可辨識** | 45 個配對有 40 個兩方向的 \|r\| 差距 < 0.02。報告中不宣稱誰領先 |
-| 4 | **CH5 是 range restriction** | 只運轉 37 天且 `cwrt` 侷限在 27.4–32.4(CH4 為 16.3–32.7)。主導變數的變異被壓縮到三分之一,相關必然下降、次要變數相對浮現。**不可解讀為機台差異** |
-| 5 | **`flow` 是機台指紋** | `flow ~ machine` = 0.920,不可用於跨機比較 |
-| 6 | **`l_p` 量化嚴重** | 僅 10 個相異值、50.2% 集中在同一值,MAD = 0。只用 Spearman,不做 z-score |
-| 7 | `CH4.flow` 停機時零點漂移 −2.74 | **已查證不影響 P4**:運轉期最小值 82.0,離零點很遠,且停機列已排除 |
-
----
-
-## 8. 專案結構
-
-```
-chiller-mvp/
-├── SPEC.md                       ← 本檔,唯一規格
-├── README.md                     怎麼跑、看什麼
-├── config/
-│   ├── preprocess.yaml           P1–P3 參數。⚠️ 已凍結,是 data/*.parquet 的重現依據
-│   └── analysis.yaml             P4 參數
-├── src/
-│   ├── preprocess/               §x.y 引用指向本檔第 4–5 章
-│   │   ├── common.py             Report / load_config / resolve / tee_output / InvariantError
-│   │   ├── discover.py           目錄掃描、TagName 識別
-│   │   ├── load.py               CSV 載入、去重
-│   │   ├── align.py              間隔推導、nearest 網格對齊、中斷偵測
-│   │   ├── params.py             門檻推導
-│   │   ├── state.py              運轉 / 暫態 / 穩態標記
-│   │   ├── clean.py              值層清洗 + 旗標層
-│   │   └── invariants.py         §5.4 不變量檢查
-│   ├── analysis/                 §x.y 引用指向本檔第 6 章
-│   │   ├── prepare.py            結構篩選、廠級合併、降頻
-│   │   ├── basic.py              Pearson / Spearman 矩陣
-│   │   ├── lag.py                落後相關(區段內配對、多母體)
-│   │   ├── partial.py            偏相關 + 分箱交叉驗證
-│   │   ├── figures.py            圖表
-│   │   ├── nonlinear.py          ⬜ 互資訊
-│   │   ├── collinear.py          ⬜ VIF
-│   │   ├── stratify.py           ⬜ 分層分析
-│   │   ├── uncertainty.py        ⬜ n_eff、block bootstrap
-│   │   ├── verdict.py            ⬜ 判定規則
-│   │   └── report.py             ⬜ 報告產生
-│   └── viz/style.py              繪圖統一樣式
-├── scripts/
-│   ├── p1_discover_load.py       P1
-│   ├── p2_align_params.py        P2
-│   ├── p3_state_clean.py         P3
-│   └── p4_correlation.py         P4(第 0–4 段已實作)
-├── tests/test_preprocess.py      15 項(12 通過 / 3 待後續階段)
-├── raw/                          原始 CSV(gitignore)
-├── data/
-│   ├── raw_1min.parquet          305,277 × 21 只做時間對齊 ← P4 的唯一輸入
-│   ├── flags_1min.parquet        305,277 × 73 旗標層
-│   └── p3/clean_1min.parquet     值層。移到子目錄,P4 不讀
-├── artifacts/
-│   ├── derived_params.json       推導出的間隔、容差、門檻
-│   └── quality_report.json       清洗統計 + 18 項不變量結果
-└── outputs/
-    ├── PREPROCESS_LOG.md         P1–P3 決策日誌
-    ├── CORRELATION_LOG.md        P4 決策日誌
-    ├── CORRELATION_REPORT.md     ⬜ 主報告(10 章)
-    ├── logs/p1~p4.log            執行紀錄(固定檔名,每次覆寫)
-    ├── tables/                   11 個 csv
-    └── figures/                  6 張 png
-```
-
-### 8.1 沿用的慣例
-
-| 慣例 | 定義於 |
-|---|---|
-| `Report`(`warn` / `fail` / `note` / `raise_if_failed`) | `src/preprocess/common.py` |
-| `load_config(path)` / `resolve(cfg, key)` | 同上 |
-| `tee_output(cfg, name)` 輸出到固定檔名 log | 同上 |
-| `InvariantError` 用於 FAIL 級檢查 | 同上 |
-| dataclass 回傳結果物件 | `align.py`、`clean.py`、`prepare.py` |
-| 決策日誌記錄「規格沒寫由我判斷」的部分 | `outputs/*_LOG.md` |
-
-### 8.2 執行
-
-```powershell
-uv sync
-.\.venv\Scripts\python.exe -m scripts.p1_discover_load
-.\.venv\Scripts\python.exe -m scripts.p2_align_params
-.\.venv\Scripts\python.exe -m scripts.p3_state_clean
-.\.venv\Scripts\python.exe -m scripts.p4_correlation
-.\.venv\Scripts\python.exe -m unittest discover -s tests
-```
-
-環境:Python 3.14.6(系統核可的直譯器);`pandas` 釘在 `<3`(本機應用程式控制原則會封鎖
-pandas 3.0.x 的 cp314 二進位檔)。
-
-### 8.3 P4 的隔離不變量
-
-**`src/analysis/` 與 `scripts/p4_correlation.py` 的原始碼中不得出現 P3 產物的檔名字樣。**
-比「未讀取該檔」更嚴 —— 能擋掉「把路徑組在 config 裡再讀進來」這種間接引用。
-以 `tokenize` 只掃字串與識別字(註解與 docstring 不會讀檔)。
-
----
-
-## 9. 資料流
+| P1 點位盤點 | `scripts.p1_discover_load` | `raw/**/*.csv` | 點位、檔案與資料品質 log |
+| P2 時間對齊 | `scripts.p2_align` | `raw/**/*.csv` | `data/raw_1min.parquet`、`artifacts/alignment_report.json` |
+| 分析資料準備 | `scripts.prepare_analysis` | `data/raw_1min.parquet` | `data/analysis_1min.parquet`、`artifacts/analysis_quality.json` |
+| P4 相關性分析 | `scripts.p4_correlation` | `data/analysis_1min.parquet` | CSV、PNG、`outputs/CORRELATION_REPORT.md` |
+| 動態呈現 | `dashboard/app.py` | `data/analysis_1min.parquet` | Streamlit 互動介面 |
 
 ```mermaid
 flowchart LR
-    CSV["raw/&#42;.csv<br/>21 點位 × 305,197 筆"]
+    CSV["raw/**/*.csv<br/>真實 BMS 匯出"]
+    P1["P1 點位盤點<br/>discover + load validation"]
+    P2["P2 時間對齊<br/>nearest to inferred grid"]
+    RAW["data/raw_1min.parquet<br/>21 欄寬表"]
+    ALIGN["artifacts/alignment_report.json"]
+    PREP["分析資料準備<br/>finite elec_kw > 0<br/>不內插、不套物理門檻"]
+    ANALYSIS["data/analysis_1min.parquet<br/>machine + 10 variables"]
+    QUALITY["artifacts/analysis_quality.json"]
+    P4["P4 批次分析<br/>correlation / lag / MI / VIF<br/>strata / bootstrap / verdict"]
+    TABLES["outputs/tables + figures<br/>CORRELATION_REPORT.md"]
+    UI["Streamlit Dashboard<br/>日期 / 機台 / 頻率 / X-Y"]
 
-    subgraph S1["1 讀資料"]
-        D["discover.py<br/>regex 識別機台"]
-        L["load.py<br/>合併 / 去重"]
-    end
-
-    subgraph S2["2 清洗"]
-        A["align.py<br/>間隔眾數 → 網格<br/>nearest 容差 1×"]
-        PRE["prepare.py<br/>elec_kw &gt; 0<br/>廠級合併 + assert"]
-    end
-
-    RAW[("raw_1min.parquet<br/>305,277 × 21")]
-
-    subgraph S3["3 分析 value 相關性"]
-        BA["basic ✅<br/>Pearson / Spearman"]
-        LG["lag ✅<br/>區段內落後掃描"]
-        PA["partial ✅<br/>偏相關 + 分箱驗證"]
-        NL["nonlinear ⬜ · collinear ⬜"]
-        SR["stratify ⬜ · uncertainty ⬜"]
-        VD["verdict ⬜<br/>方向穩健性判定"]
-    end
-
-    subgraph S4["4 動態呈現"]
-        APP["Streamlit 互動探索 ⬜<br/>選變數對 → 即時重算"]
-    end
-
-    P3X["P3 值層清洗<br/>【已取消】"]
-
-    CSV --> D --> L --> A --> RAW --> PRE
-    PRE --> BA & LG & PA & NL & SR
-    BA & LG & PA & NL & SR --> VD
-    VD --> APP
-    PRE ==> APP
-    RAW -.->|"拿不到 HPC 排程資料<br/>預測不可行 → 產物無消費者"| P3X
-
-    style RAW fill:#2f6f9f,color:#fff
-    style APP fill:#c0453a,color:#fff
-    style P3X fill:#eee,stroke-dasharray:5 4,color:#888
+    CSV --> P1
+    CSV --> P2
+    P2 --> RAW
+    P2 --> ALIGN
+    RAW --> PREP
+    PREP --> ANALYSIS
+    PREP --> QUALITY
+    ANALYSIS --> P4
+    P4 --> TABLES
+    ANALYSIS --> UI
+    QUALITY -. 品質說明 .-> UI
+    TABLES -. 預先計算 verdict .-> UI
 ```
 
-### 9.1 依賴關係
+P3 值層清洗已取消。現行流程不產生或讀取舊 P3 的 clean、flags、steady、transient、
+analysis-ready 或 imputation 產物。
 
-```
-scripts/p4_correlation.py
-  ├── data/raw_1min.parquet      ← 唯一資料輸入
-  ├── src.preprocess.common      Report / load_config / resolve / tee_output
-  ├── src.preprocess.discover    取得機台清單
-  └── config/preprocess.yaml     discovery.point_patterns
-```
+## 3. 資料契約
 
-P4 **不讀** P3 的產物(`clean_1min` / `flags_1min`),有原始碼層級的不變量把關(§8.3)。
+### 3.1 原始 CSV
 
-### 9.2 Dashboard 為什麼要「即時重算」而非讀預算好的表
+- 一個點位可由多個 CSV part 組成。
+- 欄位為 `DateTime`、`Value`、`TagName`。
+- 點位與機台名稱由 TagName／目錄結構推導，不在程式中列舉機台。
+- 重複時間戳依設定保留最後一筆；無法解析的時間或數值必須記錄。
+- 原始 CSV 永不覆寫。
 
-互動探索的組合是 45 配對 × 6 頻率 × N 種分層 —— 預先算完所有組合不切實際,
-而且使用者改一個分層條件就得重算。`src/analysis/` 的函式都是**純函式**
-(輸入 DataFrame,輸出 DataFrame),Streamlit 直接呼叫即可,不需要為 dashboard 另寫一套。
+### 3.2 `raw_1min.parquet`
 
-計算成本已驗證可接受:單一配對的 Pearson/Spearman 在 20,348 列上是毫秒級,
-偏相關一次 lstsq 同樣毫秒級,落後掃描 61 個 lag 在 30 萬列上約數秒(需快取)。
+- `DatetimeIndex` 名稱為 `timestamp`，單調遞增且唯一。
+- 欄名維持 `<machine>.<role>`；全場點位維持原角色名稱。
+- 只做最近鄰時間網格對齊，不內插、不改寫量測值。
+- 取樣間隔由時間差眾數推導；檔名中的 `1min` 由實際結果產生。
 
----
+### 3.3 `analysis_1min.parquet`
 
-## 10. 目前的主要發現
+- 一列代表某一分鐘正在運轉的單一機台。
+- 欄位為 `machine` 加 10 個原始量測：
+  `elec_kw, thermal_kw, flow, chst, chrt, cwst, cwrt, h_p, l_p, oa_t`。
+- 機台由 `raw_1min.parquet` 欄名推導。
+- 運轉唯一判定為 `elec_kw > 0`；`elec_kw == 0` 為停機並整台排除。
+- NaN、正負無限與明顯型別溢位哨兵不能參與統計，轉成缺值後採 pairwise dropna。
+- 不做內插，不使用 COP、溫度、壓力、流量或穩態門檻篩除資料。
+- 同一分鐘若多台機器同時運轉，必須中止，不能任意選一台。
+- 跨欄位物理一致性只統計與記錄，不修改值、不篩除列。
 
-| 發現 | 數字 |
-|---|---|
-| **冷卻水溫主導能耗** | `elec_kw ~ cwrt` = **+0.983**(15min);`elec_kw ~ h_p` = +0.992 |
-| **外氣溫的影響是間接的** | `elec_kw ~ oa_t` 從 **+0.862 → +0.060**(控制 `cwrt` + `machine` 後) |
-| **負載與耗電幾乎無關** | `elec_kw ~ thermal_kw` = +0.536(15min);CH4 單機 lag0 僅 +0.037,修正 4–5 分鐘相位差後也只到 **+0.200** —— 仍在「忽略」band |
-| **三個變數家族** | 冷卻水/高壓(含 `elec_kw`)、冰水(與前者反相關)、負載(`thermal_kw` + `flow`) |
+## 4. 時間處理
 
-**最關鍵的缺口**:所有分析都指向冷卻水溫主導,但資料中**沒有任何變數能解釋它如何形成**。
+BMS 寫入時間會逐步漂移，禁止直接用 `resample(...).first()` 對齊原始點位。
+正確方法是：
 
-$$T_{cw} = T_{wb} + \text{approach}(f_{fan},\ Q_{reject})$$
+1. 每個點位由相鄰時間差眾數推導取樣間隔。
+2. 所有點位建立共同等間隔網格。
+3. 使用 nearest reindex，容差為一個完整取樣間隔。
+4. 所有欄位同時缺值的連續列記為通訊中斷，但不補值。
 
-| 優先 | 項目 | 依據 |
-|---|---|---|
-| 🔴 | 冷卻水塔 CT1–CT4 頻率 | 冷卻水溫的直接控制變數,現完全缺失 |
-| 🔴 | 相對濕度或濕球溫度 | 乾球僅為代理,控制冷卻水溫後影響歸零 |
-| 🟡 | 冷卻水塔與泵浦功率 | 完整系統能耗 |
-| 🟡 | 負載側分項 | `thermal_kw` 無法由現有變數解釋 |
-| 🟢 | 冷媒種類與壓力基準 | 確認 `h_p` / `l_p` 的單位假設 |
+## 5. 降頻與分析母體
 
-> BMS 畫面已顯示這些數值,代表點位存在、歷史資料應在 Niagara 內,只是匯出時未勾選。
+- 分析頻率：`1min, 5min, 15min, 30min, 1h, 6h`。
+- 主頻率：15 分鐘。
+- 降頻單位必須是 `(時間桶, machine)`；不可混合機台切換前後的值。
+- 每桶保留 `n_samples` 與 `completeness`。
+- `completeness < 0.5` 的桶不參與該頻率統計。這是時間代表性條件，不是量測值門檻。
+- 所有方法都必須揭露實際有效樣本數。
 
----
+## 6. 分析方法
 
-## 11. 已刪除 / 未實作的原規格項目
+10 個變數共有 45 個無序配對。COP 不進主要矩陣，因為它是功率與冷凍能力的代數衍生量，
+且現有 BMS COP 點位包含明顯品質問題。
 
-原始兩份規格中,以下項目**目前不做**,理由如下:
+### 6.1 基礎相關
 
-| 原規格項目 | 狀態 | 理由 |
-|---|---|---|
-| 前處理 §6.3 衍生欄位(`dt_chw`、`kwrt`、`press_ratio` 等 9 個) | 未實作 | P4 §6.1 明確不做衍生欄位 —— 代數恆等式會製造假強相關 |
-| 前處理 §8 參考輪廓 `reference_profile.json` | 未實作 | 只有一批資料,無可比對對象。換批資料時再建 |
-| 前處理 §9 訊號特性分析 | 部分達成 | 量化特性已在 §7 記錄;獨立的 `signal_characteristics.md` 未產生 |
-| 前處理 §10 特徵白名單 | 未實作 | 本階段不建模,無特徵選擇需求 |
-| 前處理 §11 增量處理 | 未實作 | 只有一批資料 |
-| 前處理 §12 `plant_{interval}` / `{machine}_{interval}` parquet | 未產生 | P4 在記憶體中做廠級合併,不需落地 |
-| 前處理 §12 三份 md 報告 | 未產生 | 內容併入 `PREPROCESS_LOG.md` 與本檔 |
-| P4 §10 `scatter_matrix.png` | 待辦 | 第 8 段 |
-| `src/preprocess/direction.py` | 待刪 | 功能已被 `src/analysis/basic.py` 取代 |
+- Pearson 與 Spearman 矩陣。
+- pairwise dropna，不補值。
+- 同時輸出每一配對的有效樣本數。
+- 以 Spearman 作主要方向描述；Pearson 與 Spearman 差異過大時要標示。
+
+### 6.2 落後相關
+
+- 使用一分鐘資料掃描 0–60 分鐘。
+- 配對只能在同一機台、時間連續的區段內形成。
+- 同時計算 pooled-centered、pooled-raw 與各機台母體。
+- 主要母體預設為運轉資料最多的機台，由資料推導。
+- `lag_optimal.csv`、`lag_curves.csv` 與 lag 圖必須使用同一個主要母體。
+- 兩方向強度差距過小時標示為方向不可辨識，不宣稱誰領先。
+
+### 6.3 偏相關與分箱驗證
+
+- 預設控制 `cwrt` 與 `machine` dummy。
+- 配對本身包含共變量時，自動移除同名控制欄並記錄實際控制欄。
+- 另以 `cwrt × machine` 分箱相關交叉驗證。
+- 變數與控制欄近乎共線時必須標記；此時偏相關不可解讀為沒有關係。
+
+### 6.4 非線性與共線性
+
+- Mutual Information 用來補捉非單調／非線性依賴，僅作相對排序。
+- VIF 與條件數只作診斷，不用單一 VIF 門檻自動刪除變數。
+- VIF 過高、矩陣近奇異或係數不穩定，都必須在報告中說明。
+
+### 6.5 分層與不確定性
+
+- 分機台。
+- 分月份且與機台交叉，避免季節與機台混為同一效果。
+- 依 `cwrt` 區間且與機台交叉。
+- 以 lag-1 自相關估計有效樣本數。
+- 以 stationary block bootstrap 計算 Pearson／Spearman 95% 信賴區間；區塊不得跨機台。
+
+### 6.6 Verdict
+
+Verdict 是分析結果的最後彙整，不是清洗步驟。每一配對依序判定：
+
+1. `lag_hidden`
+2. `negligible`
+3. `sign_unstable`
+4. `indirect`
+5. `nonlinear`
+6. `scale_dependent`
+7. `robust`
+8. `inconclusive`
+
+另保留 `n_eff_low`、`direction_identifiable`、`collinear_with_covar`、
+`ci_crosses_zero` 等並列旗標。只有 `robust` 可直接描述為穩健正／反相關；其他類別必須
+附帶限制，所有結果都不得直接寫成因果。
+
+## 7. Dashboard
+
+Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計邏輯。至少提供：
+
+- 日期區間、機台、頻率、X／Y 變數選擇。
+- Pearson、Spearman、樣本數與散點／趨勢圖。
+- 落後曲線、偏相關、分箱結果與 MI。
+- 既有完整分析的 heatmap、verdict 與信賴區間表。
+- 清楚提示資料範圍、排除規則、共線性與「相關不等於因果」。
+- 大型計算使用快取；篩選條件改變時重新計算。
+
+## 8. 多元線性回歸擴充契約
+
+若後續確認加入，建立獨立 `src/analysis/regression.py`，不得混入資料清洗。最低要求：
+
+- 明確指定目標與解釋變數，不自動把全部欄位塞入模型。
+- 回報原始／標準化係數、VIF、條件數、HAC 標準誤與 95% 信賴區間。
+- 回報 R²、調整後 R²與殘差診斷，但不以 R² 取代物理解讀。
+- 對高度共線的溫度與壓力變數提供替代模型，不用自動門檻盲目刪欄。
+- 報告明示遺漏變數偏誤，不宣稱預測能力或因果效果。
+
+## 9. 可稽核性與測試
+
+- 每個執行入口將 stdout 寫入固定名稱的 UTF-8 log。
+- `artifacts/*.json` 保存資料契約、筆數與品質統計。
+- `outputs/IMPLEMENTATION_LOG.md` 記錄每次重整的做法、理由、偏離與驗證結果。
+- 程式不得寫死機台名稱、日期或本批筆數。
+- 測試至少涵蓋點位發現、時間對齊、停機排除、多機同跑中止、分桶不混機、lag 不跨段、
+  相關矩陣、偏相關、MI、VIF、bootstrap、verdict schema 與 Dashboard import。
+
+## 10. 驗收條件
+
+1. 從真實 CSV 可重建 `raw_1min.parquet` 與 `analysis_1min.parquet`。
+2. `analysis_1min.parquet` 不含停機列，且沒有內插值。
+3. P4 不讀取任何已取消 P3 產物，也不需要掃描 `raw/` 才能得知機台。
+4. 所有 CSV／圖表使用一致的分析母體與頻率標記。
+5. P4 產生 45 列 verdict、信賴區間、主報告及完整執行 log。
+6. Streamlit 可啟動並對篩選後資料重新計算。
+7. 測試全部通過；跳過項目必須有仍有效的理由。
+8. 文件、設定、程式與實際輸出一致。

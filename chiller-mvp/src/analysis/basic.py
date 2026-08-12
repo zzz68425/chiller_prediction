@@ -1,7 +1,6 @@
-"""P4 §6.1 Pearson 與 Spearman 相關矩陣。
+"""SPEC.md §6.1 Pearson 與 Spearman 相關矩陣。
 
-由 `src/preprocess/direction.py` 移植並擴充:原版只做「對單一 target 排序」,
-這裡改成完整的 10×10 矩陣 + 45 個配對的長表,並保留原版的方向標記邏輯
+輸出完整相關矩陣與所有無序配對的長表，並保留中性區間的方向標記邏輯
 (以 Spearman 判正負、低於中性門檻者不標方向)。
 
 **優先看 Spearman**(陷阱 #11、#14):資料含量化訊號 —— `l_p` 僅 10 個相異值、
@@ -48,7 +47,7 @@ def sign_label(r: float, negligible_abs: float) -> str:
 
 
 def strength_label(r: float, cfg: dict) -> str:
-    """§5 的敘述分級。這是呈現時的用語,不是資料篩選門檻。"""
+    """敘述分級；只影響呈現用語，不參與資料篩選。"""
     v = cfg["verdict"]
     a = abs(r) if r is not None and np.isfinite(r) else 0.0
     if a >= float(v["strong_abs"]):
@@ -88,7 +87,7 @@ def divergent_pairs(table: pd.DataFrame, threshold: float) -> pd.DataFrame:
 
 
 def check_matrix_invariants(res: CorrResult, rep) -> None:
-    """§11:矩陣對稱、對角線為 1、係數皆在 [-1, 1]。"""
+    """矩陣必須對稱、對角線為 1、係數皆在 [-1, 1]。"""
     for name, m in (("pearson", res.pearson), ("spearman", res.spearman)):
         a = m.to_numpy()
         if not np.allclose(a, a.T, equal_nan=True):

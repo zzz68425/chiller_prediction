@@ -1,7 +1,8 @@
-"""前處理模組共用:設定檔載入、路徑、WARN/FAIL 收集器。"""
+"""前處理與分析共用：設定載入、路徑、原子寫檔與 WARN/FAIL 收集器。"""
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +67,35 @@ def duration_seconds(value: str | int | float) -> float:
     return amount * multipliers[unit]
 
 
+def write_json_atomic(payload: Any, path: str | Path) -> Path:
+    """先寫同目錄暫存檔再取代目標，避免中途失敗留下半份 JSON。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    try:
+        temporary.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
+def write_parquet_atomic(frame: pd.DataFrame, path: str | Path) -> Path:
+    """原子寫入 parquet；驗證完成前不覆蓋上一版可用資料。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    try:
+        frame.to_parquet(temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
 class _Tee:
     """同時寫到終端機與檔案。"""
 
@@ -103,15 +134,15 @@ def tee_output(cfg: dict, name: str):
 
 
 class InvariantError(AssertionError):
-    """§7 不變量違反 —— 物理或邏輯上永遠成立的約束被打破,必須中止。"""
+    """資料契約或邏輯不變量被打破時中止流程。"""
 
 
 @dataclass
 class Report:
-    """WARN / FAIL 分層收集(§0 原則三)。
+    """WARN / FAIL 分層收集。
 
     不變量違反 → fail,中止;參考輪廓差異 → warn,繼續執行並記錄。
-    兩者混在一起是前一版規格最大的錯誤。
+    兩者分開，避免把資料輪廓改變誤判為程式失敗。
     """
 
     warns: list[str] = field(default_factory=list)

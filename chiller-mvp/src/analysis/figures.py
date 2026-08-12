@@ -8,6 +8,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+from scipy.cluster.hierarchy import linkage
+from scipy.spatial.distance import squareform
 
 from ..viz.style import PALETTE, apply_style, savefig
 
@@ -44,10 +46,10 @@ def clustermap(matrix: pd.DataFrame, title: str, out_dir: Path, name: str) -> Pa
     apply_style()
     dist = 1.0 - matrix.abs()
     np.fill_diagonal(dist.values, 0.0)
+    hierarchy = linkage(squareform(dist.to_numpy(), checks=False), method="average")
     g = sns.clustermap(
         matrix, cmap="RdBu_r", vmin=-1, vmax=1, center=0,
-        row_linkage=None, col_linkage=None,
-        metric="euclidean", method="average",
+        row_linkage=hierarchy, col_linkage=hierarchy,
         annot=True, fmt=".2f", annot_kws={"size": 7},
         figsize=(0.95 * len(matrix) + 3, 0.85 * len(matrix) + 3),
         linewidths=0.5, linecolor="white",
@@ -66,11 +68,17 @@ def clustermap(matrix: pd.DataFrame, title: str, out_dir: Path, name: str) -> Pa
     return p
 
 
-def r_vs_timescale(by_freq: pd.DataFrame, freqs: list[str], out_dir: Path,
-                   name: str, top: int = 10) -> Path:
+def r_vs_timescale(
+    by_freq: pd.DataFrame,
+    freqs: list[str],
+    primary_freq: str,
+    out_dir: Path,
+    name: str,
+    top: int = 10,
+) -> Path:
     """r 隨取樣頻率的變化。相關係數會隨時間尺度系統性改變,不是隨機波動。"""
     apply_style()
-    primary = by_freq[by_freq.freq == freqs[len(freqs) // 2]]
+    primary = by_freq[by_freq.freq == primary_freq]
     keep = (primary.reindex(primary.spearman_r.abs().sort_values(ascending=False).index)
             .head(top)[["var_x", "var_y"]].apply(tuple, axis=1).tolist())
     fig, ax = plt.subplots(figsize=(8, 4.5))
@@ -86,6 +94,58 @@ def r_vs_timescale(by_freq: pd.DataFrame, freqs: list[str], out_dir: Path,
     ax.set_ylabel("Spearman r")
     ax.set_title("Correlation vs time scale (top pairs at primary frequency)")
     ax.legend(ncol=2, fontsize=7, loc="best")
+    return savefig(fig, out_dir, name)
+
+
+def mi_vs_linear(table: pd.DataFrame, out_dir: Path, name: str) -> Path:
+    """線性效果量與 MI 相對排名對照。"""
+    apply_style()
+    fig, ax = plt.subplots(figsize=(6.8, 5.2))
+    ax.scatter(table["pearson_r"].abs(), table["mi_rank_pct"], s=34,
+               color=PALETTE["blue"], alpha=0.75)
+    nonlinear = table[(table["pearson_r"].abs() < 0.3) & (table["mi_rank_pct"] >= 0.5)]
+    for row in nonlinear.itertuples(index=False):
+        ax.annotate(f"{row.var_x}~{row.var_y}",
+                    (abs(row.pearson_r), row.mi_rank_pct),
+                    textcoords="offset points", xytext=(5, 4), fontsize=7)
+    ax.axvline(0.3, color="0.6", ls="--", lw=0.9)
+    ax.axhline(0.5, color="0.6", ls="--", lw=0.9)
+    ax.set_xlabel("|Pearson r|")
+    ax.set_ylabel("Mutual Information percentile")
+    ax.set_title("Nonlinear dependence screening")
+    return savefig(fig, out_dir, name)
+
+
+def bootstrap_intervals(table: pd.DataFrame, out_dir: Path, name: str,
+                        top: int = 15) -> Path:
+    """依 |Spearman| 排名前幾名的 block-bootstrap 信賴區間。"""
+    apply_style()
+    chosen = table.reindex(table["spearman_r"].abs().sort_values().index).tail(top)
+    labels = [f"{row.var_x}~{row.var_y}" for row in chosen.itertuples(index=False)]
+    y = np.arange(len(chosen))
+    center = chosen["spearman_r"].to_numpy(float)
+    low = chosen["spearman_ci_low"].to_numpy(float)
+    high = chosen["spearman_ci_high"].to_numpy(float)
+    fig, ax = plt.subplots(figsize=(8.5, max(4.8, len(chosen) * 0.34)))
+    ax.errorbar(center, y, xerr=[center - low, high - center], fmt="o",
+                color=PALETTE["blue"], ecolor="0.4", capsize=2.5)
+    ax.axvline(0, color="0.4", lw=0.9)
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels, fontsize=8)
+    ax.set_xlabel("Spearman r (95% stationary-bootstrap CI)")
+    ax.set_title("Correlation uncertainty under temporal dependence")
+    return savefig(fig, out_dir, name)
+
+
+def verdict_counts(table: pd.DataFrame, out_dir: Path, name: str) -> Path:
+    apply_style()
+    counts = table["verdict"].value_counts().sort_values()
+    fig, ax = plt.subplots(figsize=(7.5, 4.5))
+    ax.barh(counts.index, counts.values, color=PALETTE["blue"], alpha=0.85)
+    for index, value in enumerate(counts.values):
+        ax.text(value + 0.2, index, str(value), va="center", fontsize=8)
+    ax.set_xlabel("number of variable pairs")
+    ax.set_title("Final correlation verdicts")
     return savefig(fig, out_dir, name)
 
 

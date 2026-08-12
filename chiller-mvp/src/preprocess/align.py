@@ -1,16 +1,15 @@
-"""§3 取樣間隔推導與網格對齊 —— 本模組處理「時間戳漂移」這個陷阱。
+"""SPEC.md §4 取樣間隔推導與網格對齊。
 
 ⚠️ 為什麼不能用 resample:
 BMS 寫入時間會漂移數秒(本批資料 212 天內從 :37 漂到 :46,逐分鐘在 59/60/61 秒跳動)。
 `resample('1min').first()` 無條件捨去到整分,於是
     19:01:00 / 19:01:59 → 同一個 19:01 桶(丟掉一筆),19:02 桶變空(NaN)
 每個假 NaN 會讓 `NaN > threshold` 回傳 False → 被判成停機 → 憑空生出一次啟停事件。
-規格記錄的實測後果:某批資料憑空多出約 350 次啟動,看起來像嚴重 hunting,
+舊作法的實測後果是憑空多出數百次啟動，看起來像嚴重 hunting，
 實際上機組一次都沒停。
 
 正確做法是「對齊到網格 + 最近鄰 + 容差」,且容差必須是**一個完整取樣間隔**。
-容差設太小,大部分點會對不上而變成 NaN(規格實測:0.25× 間隔 → 剩 179,025 個 NaN;
-1.0× 間隔 → 剩 75 個)。
+容差設太小，大部分點會對不上而變成 NaN；現行契約使用一個完整取樣間隔。
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ class IntervalInfo:
 
 
 def infer_interval(ts: pd.DatetimeIndex, cfg: dict) -> tuple[pd.Timedelta, dict]:
-    """§3.4 由資料推導取樣間隔:取相鄰時間差的眾數。
+    """由資料推導取樣間隔：取相鄰時間差的眾數。
 
     健全性檢查:眾數與中位數相差不可超過 25%,否則代表取樣間隔不穩定
     (例如中途改過 BMS 設定、或混入了不同來源),需人工確認而非硬算下去。
@@ -59,7 +58,7 @@ def infer_interval(ts: pd.DatetimeIndex, cfg: dict) -> tuple[pd.Timedelta, dict]
 def infer_intervals(series: dict[str, pd.Series], cfg: dict) -> tuple[
     pd.Timedelta, list[IntervalInfo]
 ]:
-    """對每個點位各自推導,再取整體眾數。不同點位推出不同間隔要 WARN(§3.4)。"""
+    """對每個點位各自推導，再取整體眾數；不同間隔由入口程式記為 WARN。"""
     infos: list[IntervalInfo] = []
     for key, s in series.items():
         itv, d = infer_interval(pd.DatetimeIndex(s.index), cfg)

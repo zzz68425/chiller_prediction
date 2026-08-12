@@ -1,66 +1,65 @@
-# =============================================================================
-# P4 相關性分析 — 參數
-# 本檔所有 §x.y 引用指向:P4_相關性分析開發規格_最終版.md
-#
-# 本階段唯一目標:釐清變數之間的正反向關係。不做預測、異常偵測、最佳化。
-# 設計原則:除了物理上必然成立的結構判定外,不設任何主觀門檻。
-#
-# ⚠️ 輸入只有 raw_1min.parquet 一個檔。
-#    不讀 P3 的清洗版(內插的合成值會人為提高相關係數,而相關性量的正是共變關係),
-#    也不讀旗標層(所需資訊全部可由 raw 直接推導,見 prepare.py 的說明)。
-# =============================================================================
+# 分析資料準備、P4 相關性分析與 Dashboard 共用設定。
+# 現行依據：SPEC.md 第 3、5–7 章。
 
 paths:
   data_dir: data
+  artifacts_dir: artifacts
   outputs_dir: outputs
-  raw_dir: raw
 
-input_file: raw_1min.parquet
+input:
+  aligned_file: raw_1min.parquet
+  analysis_file: analysis_1min.parquet
+  quality_report: analysis_quality.json
 
-# §3 僅 10 個原始量測欄位,45 個配對。不做衍生欄位:溫差是原始欄位的線性組合,
-# 加進來只會製造代數恆等式造成的假強相關(press_ratio~h_p 達 +0.997),
-# 把真正的發現(elec_kw~cwrt 的 0.930)擠到後面。
 variables:
   primary: [elec_kw, thermal_kw, flow, chst, chrt, cwst, cwrt, h_p, l_p, oa_t]
 
-filter:
-  # int64 溢位的型別錯誤偵測,不是數值門檻
-  sentinel_limit: 1.0e12
-  # 桶內有效分鐘數佔比低於此值即捨棄。這不是主觀門檻而是「這個桶代表性不足」的結構判定
-  min_completeness: 0.5
+preparation:
+  # 型別溢位／哨兵的結構防線，不是物理合理值域。
+  sentinel_abs_limit: 1.0e12
+  consistency:
+    chw_dt:   {left: chrt, right: chst}
+    cw_dt:    {left: cwst, right: cwrt}
+    pressure: {left: h_p, right: l_p}
+    lift:     {left: cwrt, right: chst}
 
 resample:
   primary: 15min
   scan: [1min, 5min, 15min, 30min, 1h, 6h]
+  min_completeness: 0.5
   min_effective_n: 30
 
 correlation:
-  # machine 必須當共變量:CH5 只在 6/17–7/24 運轉,機台身分幾乎等同「夏季」,
-  # 不控制會讓 elec_kw~flow 從 +0.239 虛增為 +0.536
   covariates: [cwrt, machine]
   divergence_threshold: 0.15
   lag_max_minutes: 60
-  # 落後掃描的母體。相位差是「機台內部」的物理現象,本來就該在機台內量;
-  # 而合併去平均雖然嚴格控制了 machine,卻把兩台的相位結構混在一起平均掉。
-  #   largest_coverage 運轉時數最長的那台(預設;資料推導,不寫死機台名)
-  #   pooled_centered  合併後在各機台內去平均
-  #   per_machine_max  分機各自掃描取增益較大者 —— ⚠️ 不建議
-  #   <機台名>          指定單一機台
-  # 全部母體都會算並輸出到 lag_optimal_all_populations.csv,這裡只決定判定用哪一個。
-  #
-  # ⚠️ 為什麼不用 per_machine_max:那等於在兩台之間**挑**比較好看的結果。
-  #    實測第一名是 CH5 的 cwst~l_p,r 從 +0.002 變成 +0.072(36 倍)——
-  #    增益比的分母趨近零時會無限放大,挑出來的全是雜訊。
-  #    而且 CH5 只運轉 37 天且 cwrt 侷限在 27.4–32.4(CH4 為 16.3–32.7),
-  #    range restriction 下的相關本來就不可比(陷阱 #13)。
   lag_population: largest_coverage
-  # 兩個方向的 |r| 差距小於此值時,視為落後方向不可辨識,報告中不宣稱誰領先
   lag_direction_eps: 0.02
-  # 變數與共變量的 |r| 超過此值時,線性偏相關會「過度剝除」:
-  # 迴歸把共變量拿掉的同時,幾乎把這個變數本身也拿掉了,殘差接近純雜訊。
-  # 實測 cwst 與控制變數 cwrt 的 r = 0.9998,兩種控制法不一致的 12 個配對中
-  # cwst 出現 7 次。標記出來,這些配對的偏相關值不可解讀為「沒有關係」。
   partial_collinearity_warn: 0.95
+  binned_agreement_tolerance: 0.15
+
+nonlinear:
+  n_neighbors: 3
+  random_state: 0
+
+collinearity:
+  # 僅用於報告標示，不自動刪除欄位。
+  display_vif: 10.0
+  condition_warn: 30.0
+
+stratify:
+  by_machine: true
+  by_machine_month: true
+  by_machine_cwrt: true
+  min_rows: 30
+  cwrt_bin_width: 2.0
+  cwrt_bin_range: [16, 34]
+
+bootstrap:
+  reps: 1000
+  block_hours: 24
+  confidence: 0.95
+  seed: 0
 
 verdict:
   negligible_abs: 0.3
@@ -68,34 +67,10 @@ verdict:
   strong_abs: 0.8
   moderate_abs: 0.5
   scale_range_threshold: 0.3
-  # lag_hidden 改用「相對提升」而非絕對門檻:規格原文的
-  # 「lag0 |r| < 0.3 但 lagged |r| >= 0.3」連它自己的範例都不滿足
-  # (thermal_kw~elec_kw 的 lagged r 只有 0.245),且會先被 negligible 攔截。
-  # 改為 lagged 至少是 lag0 的 N 倍,並把 lag_hidden 提到 negligible 之前判斷。
   lag_gain_ratio: 2.0
-  # 落後後的 |r| 至少要到這個值才算「被相位差藏住」。
-  # 只看增益比會被分母趨近零的配對灌爆(0.002 -> 0.072 也是 36 倍)。
-  # 取 negligible_abs 的一半:低於此值的關係即使修正相位差後仍不值得敘述。
   lag_hidden_min_abs: 0.15
+  sign_eps: 0.05
 
-bootstrap:
-  reps: 1000
-  block_hours: 24
-  seed: 0
-
-stratify:
-  by_machine: true
-  by_month: true
-  cwrt_bin_width: 2.0
-  cwrt_bin_range: [16, 34]
-
-# §11 參考值:本批資料的特徵,不是驗收標準。差異過大只 WARN 並記錄。
-# 規格未標明頻率;實測比對後確認是 1 分鐘尺度的值。
-reference:
-  freq: 1min
-  tolerance: 0.05
-  pearson:
-    elec_kw~cwrt: 0.930
-    h_p~cwst: 0.990
-    l_p~chst: 0.085
-    elec_kw~thermal_kw: 0.191   # §4.6 掃描表的 1min 值(§11 寫 0.050 是 CH4 單機的數字)
+dashboard:
+  default_frequency: 15min
+  scatter_max_points: 10000

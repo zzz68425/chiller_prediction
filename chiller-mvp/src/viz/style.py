@@ -37,7 +37,7 @@ def apply_style() -> None:
             "ytick.labelsize": 8,
             "legend.fontsize": 8,
             "legend.frameon": False,
-            # 圖表標題/標籤一律使用英文(§8:變數命名用英文),避免中文缺字方框
+            # 圖表標題／標籤使用英文，避免不同環境中文字型缺字。
             "font.family": "DejaVu Sans",
             "axes.unicode_minus": False,
         }
