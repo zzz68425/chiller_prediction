@@ -1,0 +1,34 @@
+[project]
+name = "chiller-mvp"
+version = "0.1.0"
+description = "冰水主機 BMS 資料前處理與相關性分析"
+readme = "README.md"
+# 下限訂 3.12 是因為程式用到 PEP 604 等語法;實際開發與驗證都在 3.14.6。
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.1",
+    # 上限 <3 是本機環境限制,不是 API 需求:Windows 應用程式控制原則(Smart App
+    # Control)會封鎖 pandas 3.0.x 的 cp314 二進位檔(np_datetime.pyd / _cyutility.pyd),
+    # 匯入時報「應用程式控制原則已封鎖此檔案」。2.3.3 為信譽已建立的版本,可正常載入。
+    "pandas>=2.3.3,<3",
+    "scipy>=1.18.0",
+    "scikit-learn>=1.9.0",
+    "matplotlib>=3.11.1",
+    "seaborn>=0.13.2",
+    "pyarrow>=25.0.0",       # parquet
+    # block bootstrap:自行實作 stationary bootstrap 容易在區塊長度與
+    # 環繞取樣上出錯,VIF 與偏相關則用純 numpy 即可,故只加這一個套件。
+    "arch>=7.0",             # StationaryBootstrap
+    "pyyaml>=6.0.3",         # preprocess.yaml / analysis.yaml
+]
+
+[dependency-groups]
+# 只有跑 notebooks 才需要,不影響 python -m scripts.* 的執行
+dev = [
+    "jupyter>=1.1.1",
+    "ipykernel>=7.3.0",
+]
+
+[tool.uv]
+# 本專案以 `python -m scripts.xxx` 執行,不需要把自己安裝成套件
+package = false

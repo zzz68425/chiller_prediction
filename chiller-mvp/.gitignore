@@ -1,0 +1,16 @@
+# 原始資料與處理後資料不進版控
+raw/
+data/
+artifacts/
+
+# 可由程式重建的執行產物不進版控；根目錄的 Markdown 決策紀錄與報告保留。
+outputs/logs/
+outputs/tables/
+outputs/figures/
+outputs/**/*.parquet
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
