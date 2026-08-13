@@ -177,7 +177,7 @@ Streamlit AppTest 可完整渲染 1 個標題、5 個分頁與 10 個指標，�
 
 ## 9. 測試
 
-舊測試主要驗證 P3 補值、穩態及門檻，已改成 24 項現行測試：
+舊測試主要驗證 P3 補值、穩態及門檻，已改成 25 項現行測試：
 
 - 點位與任意機台名稱自動發現。
 - 必要／選配點位。
@@ -188,7 +188,7 @@ Streamlit AppTest 可完整渲染 1 個標題、5 個分頁與 10 個指標，�
 - Pearson／Spearman、partial、MI、VIF、分層、bootstrap、verdict schema。
 - Dashboard 安全 import。
 
-目前結果：**24/24 通過，0 skipped**。
+目前結果：**25/25 通過，0 skipped**。
 
 ## 10. 尚未做與限制
 
@@ -196,3 +196,13 @@ Streamlit AppTest 可完整渲染 1 個標題、5 個分頁與 10 個指標，�
 - 沒有自訂物理值域 threshold；這是已確認的政策，不是遺漏。
 - 尚未串接即時 BMS／資料庫；Dashboard 互動的是目前 parquet 批次資料。
 - 缺少 HPC 排程、冷卻水塔頻率、濕球溫度與完整輔機功率，不能宣稱因果或預測能力。
+
+## 11. Streamlit CLI 匯入路徑修正
+
+- 實際以 `uv run streamlit run dashboard/app.py` 啟動時，Streamlit 將 `dashboard/`
+  放在腳本搜尋路徑，導致同層的 `src/` 無法匯入。
+- `dashboard/app.py` 現在會先依自身檔案位置加入專案根目錄，不再依賴呼叫端的
+  `PYTHONPATH`；`uv run streamlit run` 與 `uv run python -m streamlit run` 都適用。
+- 新增隔離回歸測試，模擬只有 `dashboard/` 位於腳本搜尋起點的情況。
+- 使用實際 CLI 啟動並由瀏覽器載入完整頁面驗證：標題、篩選器、10 個指標與散點圖
+  均完成渲染，沒有 `ModuleNotFoundError` 或瀏覽器 console error。

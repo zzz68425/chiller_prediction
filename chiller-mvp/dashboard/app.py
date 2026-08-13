@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import timedelta
 from pathlib import Path
+
+# Streamlit 以檔案路徑啟動時只保證 dashboard/ 在 sys.path；先加入專案根目錄，
+# 讓 `streamlit run` 與 `python -m streamlit run` 都能匯入同層的 src package。
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPOSITORY_ROOT))
 
 import numpy as np
 import pandas as pd
