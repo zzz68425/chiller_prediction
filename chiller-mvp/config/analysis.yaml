@@ -84,3 +84,5 @@ verdict:
 dashboard:
   default_frequency: 15min
   scatter_max_points: 10000
+  full_table_page_sizes: [100, 500, 1000, 5000]
+  full_table_default_page_size: 500

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from datetime import timedelta
@@ -26,7 +27,12 @@ from src.analysis.explore import (
     pair_metrics,
     resampled_view,
 )
-from src.analysis.prepare import MACHINE_COL, validate_analysis_frame
+from src.analysis.prepare import (
+    COMPLETENESS_COL,
+    MACHINE_COL,
+    N_SAMPLES_COL,
+    validate_analysis_frame,
+)
 from src.analysis.regression import RegressionResult, fit_pair_regression
 from src.preprocess.common import PROJECT_ROOT, load_config, resolve
 
@@ -86,6 +92,38 @@ def _format_metric(value: float) -> str:
 
 def _date_range(frame: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp]:
     return frame.index.min().normalize(), frame.index.max().normalize()
+
+
+def _complete_pair_table(view: pd.DataFrame, x: str, y: str) -> pd.DataFrame:
+    """建立未抽樣配對表，保留時間桶的樣本數與完整率。"""
+    columns = [MACHINE_COL, x, y, N_SAMPLES_COL, COMPLETENESS_COL]
+    table = view[columns].dropna(subset=[x, y]).reset_index()
+    table = table.rename(columns={table.columns[0]: "timestamp"})
+    return table.sort_values(["timestamp", MACHINE_COL], kind="stable").reset_index(
+        drop=True
+    )
+
+
+def _page_rows(
+    frame: pd.DataFrame,
+    page: int,
+    page_size: int,
+) -> tuple[pd.DataFrame, int, int, int]:
+    """回傳指定頁、總頁數及 1-based 起訖列；所有頁合併後不遺漏資料。"""
+    if page_size < 1:
+        raise ValueError("page_size 必須大於 0")
+    total_pages = max((len(frame) + page_size - 1) // page_size, 1)
+    if not 1 <= page <= total_pages:
+        raise ValueError(f"page 必須介於 1 與 {total_pages} 之間")
+    start = (page - 1) * page_size
+    stop = min(start + page_size, len(frame))
+    first_row = start + 1 if len(frame) else 0
+    return frame.iloc[start:stop].copy(), total_pages, first_row, stop
+
+
+def _widget_key(prefix: str, *parts: object) -> str:
+    payload = "|".join(map(str, parts)).encode("utf-8")
+    return f"{prefix}_{hashlib.sha1(payload).hexdigest()[:12]}"
 
 
 def _regression_chart(
@@ -324,6 +362,71 @@ def main() -> None:
                 f"散點最多顯示 {plotted:,} 點；回歸使用完整有效配對。"
                 "模型方向是 Y 對 X；反轉 X/Y 會得到不同模型。"
                 "這些曲線是樣本內描述，不是預測或因果效果。"
+            )
+
+        complete_table = _complete_pair_table(view, x, y)
+        with st.expander(
+            f"完整降頻資料（未抽樣，共 {len(complete_table):,} 列）",
+            expanded=False,
+        ):
+            st.caption(
+                f"此表包含目前篩選條件下的全部有效 X/Y 配對，沒有繪圖抽樣。"
+                f"timestamp 是 {frequency} 時間桶起點；例如 00:00 代表從 00:00 開始的桶。"
+            )
+            page_sizes = [int(size) for size in cfg["dashboard"]["full_table_page_sizes"]]
+            default_page_size = int(cfg["dashboard"]["full_table_default_page_size"])
+            filter_signature = (
+                start,
+                end_exclusive,
+                tuple(selected_machines),
+                frequency,
+                x,
+                y,
+            )
+            page_size = st.selectbox(
+                "每頁筆數",
+                page_sizes,
+                index=page_sizes.index(default_page_size),
+                key=_widget_key("full_table_page_size", *filter_signature),
+            )
+            total_pages = max((len(complete_table) + page_size - 1) // page_size, 1)
+            page = int(
+                st.number_input(
+                    "頁碼",
+                    min_value=1,
+                    max_value=total_pages,
+                    value=1,
+                    step=1,
+                    key=_widget_key(
+                        "full_table_page", *filter_signature, page_size
+                    ),
+                )
+            )
+            page_table, _, first_row, last_row = _page_rows(
+                complete_table, page, page_size
+            )
+            st.dataframe(
+                page_table,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "timestamp": st.column_config.DatetimeColumn(
+                        "時間桶起點", format="YYYY-MM-DD HH:mm:ss"
+                    ),
+                    MACHINE_COL: "機台",
+                    x: x,
+                    y: y,
+                    N_SAMPLES_COL: st.column_config.NumberColumn(
+                        "桶內樣本數", format="%d"
+                    ),
+                    COMPLETENESS_COL: st.column_config.NumberColumn(
+                        "完整率 (0–1)", format="%.3f"
+                    ),
+                },
+            )
+            st.caption(
+                f"第 {page:,}/{total_pages:,} 頁｜顯示第 {first_row:,}–{last_row:,} 列，"
+                f"總計 {len(complete_table):,} 列。切換頁碼可查看全部資料。"
             )
 
         st.markdown("#### 模型摘要")

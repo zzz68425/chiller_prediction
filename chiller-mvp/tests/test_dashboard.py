@@ -8,6 +8,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import pandas as pd
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,6 +38,22 @@ class DashboardTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_complete_table_pagination_has_no_omissions(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        source = pd.DataFrame({"value": range(23)})
+        pages = [module._page_rows(source, page, 5)[0] for page in range(1, 6)]
+        rebuilt = pd.concat(pages)
+        pd.testing.assert_frame_equal(rebuilt, source)
+        last, total_pages, first_row, last_row = module._page_rows(source, 5, 5)
+        self.assertEqual(total_pages, 5)
+        self.assertEqual((first_row, last_row), (21, 23))
+        self.assertEqual(last["value"].tolist(), [20, 21, 22])
+        empty, total_pages, first_row, last_row = module._page_rows(
+            source.iloc[0:0], 1, 5
+        )
+        self.assertTrue(empty.empty)
+        self.assertEqual((total_pages, first_row, last_row), (1, 0, 0))
 
 
 if __name__ == "__main__":

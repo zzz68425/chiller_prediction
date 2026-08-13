@@ -76,3 +76,4 @@ uv run streamlit run dashboard/app.py
 - 配對探索的分機台 OLS、Huber、LOWESS 曲線與殘差診斷
 
 Dashboard 與批次分析共用 `src/analysis/`，不複製統計公式。
+散點圖為效能可抽樣；「完整降頻資料」區塊採分頁顯示全部有效配對與時間桶品質欄位。
