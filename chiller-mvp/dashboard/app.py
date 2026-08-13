@@ -34,6 +34,11 @@ from src.analysis.prepare import (
     validate_analysis_frame,
 )
 from src.analysis.regression import RegressionResult, fit_pair_regression
+from src.analysis.target import (
+    TargetAnalysisResult,
+    fit_target_analysis,
+    reference_table,
+)
 from src.preprocess.common import PROJECT_ROOT, load_config, resolve
 
 CONFIG_PATH = PROJECT_ROOT / "config" / "analysis.yaml"
@@ -84,6 +89,39 @@ def cached_regression(
     )
     view = resampled_view(selected, frequency, list(cfg["variables"]["primary"]), cfg)
     return fit_pair_regression(view, x, y, method, grouping, cfg)
+
+
+@st.cache_data(show_spinner="計算動態目標模型…")
+def cached_target_analysis(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machines: tuple[str, ...],
+    frequency: str,
+    target: str,
+    predictors: tuple[str, ...],
+    controls: tuple[str, ...],
+    grouping: str,
+    hac_hours: int,
+) -> TargetAnalysisResult:
+    """只有按下執行後才計算；cache key 包含資料版本與完整模型設定。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), list(machines)
+    )
+    view = resampled_view(selected, frequency, list(cfg["variables"]["primary"]), cfg)
+    return fit_target_analysis(
+        view,
+        target,
+        list(predictors),
+        list(controls),
+        grouping,
+        frequency,
+        hac_hours,
+        cfg,
+    )
 
 
 def _format_metric(value: float) -> str:
@@ -221,6 +259,46 @@ def _residual_charts(
     return residual_scatter + zero, residual_time + zero
 
 
+def _target_forest_chart(coefficients: pd.DataFrame) -> alt.LayerChart:
+    """標準化係數及 HAC 95% CI；CI 跨 0 者以灰色標示。"""
+    plot = coefficients.replace([np.inf, -np.inf], np.nan).dropna(
+        subset=["standardized_coefficient", "hac_ci_low", "hac_ci_high"]
+    ).copy()
+    plot["series"] = plot["predictor"] + " · " + plot["group"].astype(str)
+    plot["ci_status"] = np.where(plot["ci_crosses_zero"], "CI 跨 0", "CI 未跨 0")
+    y = alt.Y("series:N", title=None, sort=None)
+    color = alt.Color(
+        "ci_status:N",
+        title="HAC 95% CI",
+        scale=alt.Scale(domain=["CI 未跨 0", "CI 跨 0"], range=["#2563EB", "#9CA3AF"]),
+    )
+    intervals = alt.Chart(plot).mark_rule(strokeWidth=3).encode(
+        x=alt.X("hac_ci_low:Q", title="標準化係數 β（HAC 95% CI）"),
+        x2="hac_ci_high:Q",
+        y=y,
+        color=color,
+        tooltip=[
+            alt.Tooltip("group:N", title="機台／群組"),
+            alt.Tooltip("predictor:N", title="變數"),
+            alt.Tooltip("standardized_coefficient:Q", title="β", format="+.4f"),
+            alt.Tooltip("hac_ci_low:Q", title="CI 下限", format="+.4f"),
+            alt.Tooltip("hac_ci_high:Q", title="CI 上限", format="+.4f"),
+            alt.Tooltip("vif:Q", title="VIF", format=".3f"),
+        ],
+    )
+    points = alt.Chart(plot).mark_point(filled=True, size=90).encode(
+        x="standardized_coefficient:Q",
+        y=y,
+        color=color,
+    )
+    zero = alt.Chart(pd.DataFrame({"zero": [0.0]})).mark_rule(
+        color="#111827", strokeDash=[5, 4]
+    ).encode(x="zero:Q")
+    return (zero + intervals + points).properties(
+        height=max(280, 38 * len(plot))
+    )
+
+
 def main() -> None:
     st.set_page_config(page_title="Chiller Correlation Explorer", layout="wide")
     cfg = load_config(CONFIG_PATH)
@@ -277,8 +355,8 @@ def main() -> None:
         st.stop()
     metrics = pair_metrics(view, x, y, cfg)
 
-    overview, matrix_tab, lag_tab, verdict_tab, quality_tab = st.tabs(
-        ["配對探索", "相關矩陣", "Lag", "完整 Verdict", "資料品質"]
+    overview, target_tab, matrix_tab, lag_tab, verdict_tab, quality_tab = st.tabs(
+        ["配對探索", "目標驅動分析", "相關矩陣", "Lag", "完整 Verdict", "資料品質"]
     )
 
     with overview:
@@ -486,6 +564,279 @@ def main() -> None:
                 with residual_right:
                     st.altair_chart(residual_time, width="stretch")
                     st.caption("殘差長時間同方向或 lag-1 偏高，代表時間相依仍存在。")
+
+    with target_tab:
+        st.subheader("動態目標變數分析")
+        st.caption(
+            "選擇一個目標 Y、多個候選 X 與控制變數；模型使用目前日期、機台與頻率下的"
+            "全部共同完整資料列。結果描述條件關聯，不代表因果。"
+        )
+        settings = cfg["target_analysis"]
+        selector_left, selector_middle, selector_right = st.columns(3)
+        with selector_left:
+            default_target = str(settings["default_target"])
+            target = st.selectbox(
+                "目標變數 Y",
+                variables,
+                index=variables.index(default_target),
+                key="target_analysis_y",
+            )
+        predictor_options = [variable for variable in variables if variable != target]
+        default_predictors = [
+            variable
+            for variable in settings["default_predictors"]
+            if variable in predictor_options
+        ]
+        if not default_predictors and predictor_options:
+            default_predictors = predictor_options[:1]
+        with selector_middle:
+            predictors = st.multiselect(
+                "候選解釋變數 X",
+                predictor_options,
+                default=default_predictors,
+                key=f"target_predictors_{target}",
+                help="所有 X 會同時放進多元模型；高 VIF 只警告，不會自動刪欄。",
+            )
+        control_options = [MACHINE_COL] + [
+            variable
+            for variable in variables
+            if variable != target and variable not in predictors
+        ]
+        default_controls = [
+            control
+            for control in settings["default_controls"]
+            if control in control_options
+        ]
+        with selector_right:
+            controls = st.multiselect(
+                "控制變數",
+                control_options,
+                default=default_controls,
+                key=_widget_key("target_controls", target, tuple(predictors)),
+                help="每個 X 的 Partial 會控制其他已選 X，再加上這裡選定的控制變數。",
+            )
+
+        option_left, option_middle, option_right = st.columns(3)
+        with option_left:
+            grouping_label = st.radio(
+                "目標模型分組",
+                ["分機台", "合併"],
+                index=0 if settings["default_grouping"] == "per_machine" else 1,
+                horizontal=True,
+                key="target_grouping",
+            )
+            target_grouping = "per_machine" if grouping_label == "分機台" else "pooled"
+        with option_middle:
+            hac_options = [int(value) for value in settings["hac_hours_options"]]
+            default_hac = int(settings["default_hac_hours"])
+            hac_hours = st.selectbox(
+                "HAC 時間窗（小時）",
+                hac_options,
+                index=hac_options.index(default_hac),
+                key="target_hac_hours",
+                help="依分析頻率換算 maxlags；只修正標準誤與信賴區間，不改 OLS 係數。",
+            )
+        with option_right:
+            metadata = cfg["variables"].get("metadata", {})
+            categories = sorted(
+                {
+                    metadata.get(variable, {}).get("category", "未分類")
+                    for variable in predictors
+                }
+            )
+            st.markdown("**目前 X 類型**")
+            st.caption("、".join(categories) if categories else "尚未選擇")
+
+        signature = (
+            str(start),
+            str(end_exclusive),
+            tuple(selected_machines),
+            frequency,
+            target,
+            tuple(predictors),
+            tuple(controls),
+            target_grouping,
+            int(hac_hours),
+            path.stat().st_mtime_ns,
+        )
+        if st.button(
+            "執行目標分析",
+            type="primary",
+            disabled=not predictors,
+            key="run_target_analysis",
+        ):
+            st.session_state["target_analysis_signature"] = signature
+
+        if not predictors:
+            st.info("請至少選擇一個候選解釋變數 X。")
+        elif st.session_state.get("target_analysis_signature") != signature:
+            st.info("設定已就緒；按「執行目標分析」後才會計算，避免每次操作都重跑 HAC。")
+        else:
+            try:
+                target_result = cached_target_analysis(
+                    str(path),
+                    path.stat().st_mtime_ns,
+                    str(start),
+                    str(end_exclusive),
+                    tuple(selected_machines),
+                    frequency,
+                    target,
+                    tuple(predictors),
+                    tuple(controls),
+                    target_grouping,
+                    int(hac_hours),
+                )
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                for warning in target_result.warnings:
+                    st.warning(warning)
+
+                summaries = target_result.summaries
+                successful = summaries[summaries["status"] == "ok"]
+                coefficients = target_result.coefficients
+                metric_columns = st.columns(4)
+                metric_columns[0].metric(
+                    "共同完整列",
+                    f"{int(successful['n'].sum()):,}" if not successful.empty else "0",
+                    help="分機台時為各機台模型有效列加總。",
+                )
+                metric_columns[1].metric("模型群組", f"{len(successful):,}")
+                adjusted = successful["adjusted_r_squared"].median()
+                metric_columns[2].metric(
+                    "Adjusted R² 中位數",
+                    "—" if not np.isfinite(adjusted) else f"{adjusted:.3f}",
+                )
+                maximum_vif = (
+                    coefficients["vif"].replace([np.inf, -np.inf], np.nan).max()
+                    if not coefficients.empty
+                    else np.nan
+                )
+                metric_columns[3].metric(
+                    "最大有限 VIF",
+                    "—" if not np.isfinite(maximum_vif) else f"{maximum_vif:.2f}",
+                )
+
+                if coefficients.empty:
+                    st.warning("目前設定沒有成功建立任何模型，請查看上方警告及摘要。")
+                else:
+                    st.altair_chart(
+                        _target_forest_chart(coefficients), width="stretch"
+                    )
+                    st.caption(
+                        "點是標準化多元 OLS 係數，橫線是 HAC 95% CI；每個模型群組的所有"
+                        "係數使用同一批完整列。CI 跨 0 代表目前方向不明確。"
+                    )
+
+                    coefficient_columns = [
+                        "group",
+                        "predictor",
+                        "category",
+                        "n",
+                        "spearman_r",
+                        "partial_r",
+                        "partial_controls",
+                        "standardized_coefficient",
+                        "hac_ci_low",
+                        "hac_ci_high",
+                        "ci_crosses_zero",
+                        "vif",
+                        "vif_high",
+                        "mutual_information",
+                        "stability",
+                    ]
+                    st.dataframe(
+                        coefficients[coefficient_columns],
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "group": "機台／群組",
+                            "predictor": "X",
+                            "category": "變數類型",
+                            "n": st.column_config.NumberColumn("n", format="%d"),
+                            "spearman_r": st.column_config.NumberColumn(
+                                "Spearman", format="%+.4f"
+                            ),
+                            "partial_r": st.column_config.NumberColumn(
+                                "動態 Partial", format="%+.4f"
+                            ),
+                            "partial_controls": "Partial 實際控制",
+                            "standardized_coefficient": st.column_config.NumberColumn(
+                                "標準化 β", format="%+.4f"
+                            ),
+                            "hac_ci_low": st.column_config.NumberColumn(
+                                "HAC CI 下限", format="%+.4f"
+                            ),
+                            "hac_ci_high": st.column_config.NumberColumn(
+                                "HAC CI 上限", format="%+.4f"
+                            ),
+                            "ci_crosses_zero": "CI 跨 0",
+                            "vif": st.column_config.NumberColumn("VIF", format="%.3f"),
+                            "vif_high": "高 VIF",
+                            "mutual_information": st.column_config.NumberColumn(
+                                "MI", format="%.4f"
+                            ),
+                            "stability": "機台／月份穩定性",
+                        },
+                    )
+
+                    download_left, download_right = st.columns(2)
+                    with download_left:
+                        st.download_button(
+                            "下載目前係數 CSV",
+                            coefficients.to_csv(index=False).encode("utf-8-sig"),
+                            file_name=f"target_{target}_coefficients.csv",
+                            mime="text/csv",
+                        )
+                    with download_right:
+                        st.download_button(
+                            "下載穩定性明細 CSV",
+                            target_result.stability.to_csv(index=False).encode(
+                                "utf-8-sig"
+                            ),
+                            file_name=f"target_{target}_stability.csv",
+                            mime="text/csv",
+                        )
+
+                with st.expander("模型摘要與共同完整列", expanded=False):
+                    st.dataframe(
+                        summaries,
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "n": st.column_config.NumberColumn("共同完整列", format="%d"),
+                            "source_rows": st.column_config.NumberColumn(
+                                "模型前列數", format="%d"
+                            ),
+                            "dropped_missing": st.column_config.NumberColumn(
+                                "共同缺值排除", format="%d"
+                            ),
+                            "adjusted_r_squared": st.column_config.NumberColumn(
+                                "Adjusted R²", format="%.4f"
+                            ),
+                            "residual_lag1": st.column_config.NumberColumn(
+                                "殘差 lag-1", format="%.4f"
+                            ),
+                        },
+                    )
+
+                with st.expander("Tagname 說明與參考值（不篩資料）", expanded=False):
+                    selected_reference_variables = [
+                        target,
+                        *predictors,
+                        *[control for control in controls if control != MACHINE_COL],
+                    ]
+                    st.dataframe(
+                        reference_table(
+                            cfg, list(dict.fromkeys(selected_reference_variables))
+                        ),
+                        width="stretch",
+                        hide_index=True,
+                    )
+                    st.caption(
+                        "來源文件的臨界值只作參考顯示。H_P／L_P 的單位與參考值單位不一致，"
+                        "不進行數值比較；所有參考值均不參與清洗、模型或樣本排除。"
+                    )
 
     with matrix_tab:
         method = st.radio("矩陣方法", ["Spearman", "Pearson"], horizontal=True)

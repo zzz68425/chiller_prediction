@@ -13,6 +13,50 @@ input:
 
 variables:
   primary: [elec_kw, thermal_kw, flow, chst, chrt, cwst, cwrt, h_p, l_p, oa_t]
+  # 中文說明、單位及參考值依 tagname 說明_v2.xlsx；reference 只顯示，不篩資料。
+  metadata:
+    elec_kw:
+      source_item: kW
+      label: 冰水主機電功率
+      unit: kW
+      category: 主機電氣／冷媒量測
+      reference: 118 kW
+    thermal_kw:
+      source_item: RF_CH4_kW
+      label: 冰水主機製冷量
+      unit: kW
+      category: 目標／能力量測
+      reference: 703 kW
+    flow: {source_item: Flow, label: 冰水流量, unit: m³/Hr, category: 冰水側量測}
+    chst: {source_item: CHST, label: 冰水出水溫度（蒸發器 → CRAH）, unit: °C, category: 冰水側量測}
+    chrt: {source_item: CHRT, label: 冰水回水溫度（CRAH → 蒸發器）, unit: °C, category: 冰水側量測}
+    cwst:
+      source_item: CWST
+      label: 冷卻水出水溫度（冷凝器 → 冷卻水塔）
+      unit: °C
+      category: 冷卻水側量測
+      reference: 37 °C
+    cwrt:
+      source_item: CWRT
+      label: 冷卻水回水溫度（冷卻水塔 → 冷凝器）
+      unit: °C
+      category: 冷卻水側量測
+      reference: 32 °C
+    h_p:
+      source_item: H_P
+      label: 冷媒高壓壓力
+      unit: kg/m³
+      category: 主機電氣／冷媒量測
+      reference: 9.5–12.5 kg/cm²
+      reference_note: 來源文件的單位欄與臨界值單位不一致，未驗證且不得比較或篩選。
+    l_p:
+      source_item: L_P
+      label: 冷媒低壓壓力
+      unit: kg/m³
+      category: 主機電氣／冷媒量測
+      reference: 2.5–3.5 kg/cm²
+      reference_note: 來源文件的單位欄與臨界值單位不一致，未驗證且不得比較或篩選。
+    oa_t: {source_item: OA_T, label: 外氣溫度, unit: °C, category: 外部環境}
 
 preparation:
   # 型別溢位／哨兵的結構防線，不是物理合理值域。
@@ -70,6 +114,20 @@ regression:
   huber_epsilon: 1.35
   lowess_frac: 0.2
   lowess_iterations: 1
+
+target_analysis:
+  minimum_rows: 30
+  default_target: thermal_kw
+  default_predictors: [oa_t, cwrt]
+  default_controls: [machine]
+  default_grouping: per_machine
+  hac_hours_options: [4, 12, 24]
+  default_hac_hours: 24
+  confidence: 0.95
+  stability_sign_epsilon: 0.05
+  # thermal_kw 來源只說明為製冷量，沒有提供公式；以下只用來顯示語意警告。
+  possible_thermal_measurements: [flow, chst, chrt]
+  reference_limits_mode: display_only
 
 verdict:
   negligible_abs: 0.3

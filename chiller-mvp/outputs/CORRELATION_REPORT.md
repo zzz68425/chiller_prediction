@@ -1,6 +1,6 @@
 # 冰水主機 value 相關性分析報告
 
-> 產生時間：2026-08-13T02:00:33
+> 產生時間：2026-08-14T03:36:03
 > 本報告描述統計關聯，不代表因果，也不提供預測模型。
 
 ## 1. 資料與清洗契約
@@ -127,6 +127,9 @@ stationary block bootstrap。Verdict 是上述結果的彙整，不參與清洗�
 - `outputs/tables/effective_sample_size.csv`
 - `outputs/tables/bootstrap_ci.csv`
 - `outputs/tables/verdict.csv`
+- `outputs/tables/target_model_coefficients.csv`
+- `outputs/tables/target_model_diagnostics.csv`
+- `outputs/tables/target_model_stability.csv`
 - `outputs/figures/heatmap_pearson.png`
 - `outputs/figures/heatmap_spearman.png`
 - `outputs/figures/clustermap.png`

@@ -22,6 +22,12 @@ from src.analysis.prepare import (
 )
 from src.analysis.regression import fit_pair_regression
 from src.analysis.stratify import stratification_summary, stratified_correlations
+from src.analysis.target import (
+    fit_target_analysis,
+    hac_maxlags,
+    reference_table,
+    validate_target_selection,
+)
 from src.analysis.uncertainty import bootstrap_correlations, effective_sample_table
 from src.analysis.verdict import verdict_table
 from src.preprocess.common import InvariantError, Report, load_config
@@ -318,6 +324,97 @@ class RegressionTests(unittest.TestCase):
         self.assertGreater(row["r_squared"], 0.95)
         self.assertEqual(row["n"], len(frame))
         self.assertEqual(len(result.curves), CFG["regression"]["curve_points"])
+
+
+class TargetAnalysisTests(unittest.TestCase):
+    def test_common_complete_rows_and_dynamic_partial_controls(self) -> None:
+        rng = np.random.default_rng(7)
+        index = pd.date_range("2026-01-01", periods=240, freq="15min")
+        x1 = rng.normal(size=len(index))
+        x2 = rng.normal(size=len(index))
+        y = 2.0 * x1 - 3.0 * x2 + rng.normal(scale=0.1, size=len(index))
+        frame = pd.DataFrame(
+            {MACHINE_COL: "A", "target": y, "x1": x1, "x2": x2},
+            index=index,
+        )
+        frame.loc[index[5], "x2"] = np.nan
+        result = fit_target_analysis(
+            frame, "target", ["x1", "x2"], [MACHINE_COL],
+            "per_machine", "15min", 4, CFG
+        )
+        coefficients = result.coefficients.set_index("predictor")
+        self.assertEqual(set(coefficients.index), {"x1", "x2"})
+        self.assertTrue(coefficients["n"].eq(239).all())
+        self.assertGreater(coefficients.loc["x1", "standardized_coefficient"], 0)
+        self.assertLess(coefficients.loc["x2", "standardized_coefficient"], 0)
+        self.assertEqual(coefficients.loc["x1", "partial_controls"], "x2")
+        self.assertEqual(coefficients.loc["x2", "partial_controls"], "x1")
+        self.assertEqual(int(result.summaries.loc[0, "hac_maxlags"]), 16)
+
+    def test_per_machine_model_keeps_opposite_directions_separate(self) -> None:
+        index = pd.date_range("2026-01-01", periods=160, freq="15min")
+        x = np.linspace(0, 10, 160)
+        frame = pd.DataFrame(
+            {
+                MACHINE_COL: ["A"] * 80 + ["B"] * 80,
+                "x": x,
+                "target": np.r_[2 * x[:80], -x[80:]],
+            },
+            index=index,
+        )
+        result = fit_target_analysis(
+            frame, "target", ["x"], [], "per_machine", "15min", 4, CFG
+        )
+        coefficients = result.coefficients.set_index("group")
+        self.assertGreater(coefficients.loc["A", "standardized_coefficient"], 0.99)
+        self.assertLess(coefficients.loc["B", "standardized_coefficient"], -0.99)
+        self.assertEqual(set(coefficients.index), {"A", "B"})
+
+    def test_high_vif_warns_but_keeps_both_predictors(self) -> None:
+        rng = np.random.default_rng(11)
+        index = pd.date_range("2026-01-01", periods=160, freq="15min")
+        x1 = rng.normal(size=len(index))
+        x2 = 2 * x1
+        frame = pd.DataFrame(
+            {
+                MACHINE_COL: "A",
+                "target": x1 + rng.normal(scale=0.05, size=len(index)),
+                "x1": x1,
+                "x2": x2,
+            },
+            index=index,
+        )
+        result = fit_target_analysis(
+            frame, "target", ["x1", "x2"], [], "pooled", "15min", 4, CFG
+        )
+        self.assertEqual(set(result.coefficients["predictor"]), {"x1", "x2"})
+        self.assertTrue(result.coefficients["vif_high"].all())
+        self.assertTrue(any("高 VIF" in warning for warning in result.warnings))
+
+    def test_reference_values_do_not_filter_model_rows(self) -> None:
+        index = pd.date_range("2026-01-01", periods=80, freq="15min")
+        frame = pd.DataFrame(
+            {
+                MACHINE_COL: "A",
+                "thermal_kw": np.linspace(704, 900, len(index)),
+                "oa_t": np.linspace(20, 40, len(index)),
+            },
+            index=index,
+        )
+        result = fit_target_analysis(
+            frame, "thermal_kw", ["oa_t"], [], "pooled", "15min", 4, CFG
+        )
+        self.assertEqual(int(result.summaries.loc[0, "n"]), len(frame))
+        references = reference_table(CFG, ["thermal_kw"])
+        self.assertEqual(references.loc[0, "mode"], "display_only")
+        self.assertEqual(references.loc[0, "source_item"], "RF_CH4_kW")
+        self.assertEqual(references.loc[0, "reference"], "703 kW")
+
+    def test_invalid_dynamic_selection_is_rejected(self) -> None:
+        frame = pd.DataFrame({MACHINE_COL: ["A"], "x": [1.0], "y": [2.0]})
+        with self.assertRaisesRegex(ValueError, "目標變數"):
+            validate_target_selection(frame, "y", ["x"], ["y"], "pooled")
+        self.assertEqual(hac_maxlags("15min", 24, 1000), 96)
 
 
 if __name__ == "__main__":

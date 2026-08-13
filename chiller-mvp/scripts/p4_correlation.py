@@ -29,6 +29,8 @@ from src.analysis.partial import cross_validate, partial_matrix, partial_table
 from src.analysis.prepare import MACHINE_COL, downsample, validate_analysis_frame
 from src.analysis.report import generate_correlation_report
 from src.analysis.stratify import stratification_summary, stratified_correlations
+from src.analysis.target import fit_target_analysis
+from src.analysis.target_report import generate_target_report
 from src.analysis.uncertainty import bootstrap_correlations, effective_sample_table
 from src.analysis.verdict import frequency_summary, verdict_table
 from src.preprocess.common import PROJECT_ROOT, Report, load_config, resolve, tee_output
@@ -188,9 +190,37 @@ def _run() -> None:
     )
     _require_rows("verdict", verdicts, pair_count, rep)
     print(f"   {verdicts['verdict'].value_counts().to_dict()}")
+
+    print("\n10) default dynamic target model")
+    target_settings = cfg["target_analysis"]
+    default_target = str(target_settings["default_target"])
+    default_predictors = list(target_settings["default_predictors"])
+    default_controls = list(target_settings["default_controls"])
+    default_grouping = str(target_settings["default_grouping"])
+    default_hac_hours = int(target_settings["default_hac_hours"])
+    target_result = fit_target_analysis(
+        primary.data,
+        default_target,
+        default_predictors,
+        default_controls,
+        default_grouping,
+        primary.freq,
+        default_hac_hours,
+        cfg,
+    )
+    if target_result.coefficients.empty:
+        rep.fail("預設動態目標模型沒有產生係數")
+    for warning in target_result.warnings:
+        rep.warn(f"target model: {warning}")
+    print(
+        f"   {default_target} ~ {' + '.join(default_predictors)}; "
+        f"groups={len(target_result.summaries)}, "
+        f"coefficients={len(target_result.coefficients)}, "
+        f"stability_rows={len(target_result.stability)}"
+    )
     rep.raise_if_failed("P4 invariants")
 
-    print("\n10) write tables, figures and report")
+    print("\n11) write tables, figures and report")
     outputs = resolve(cfg, "outputs_dir")
     tables = outputs / "tables"
     figures = outputs / "figures"
@@ -225,6 +255,9 @@ def _run() -> None:
         "effective_sample_size.csv": effective_n,
         "bootstrap_ci.csv": uncertainty,
         "verdict.csv": verdicts,
+        "target_model_coefficients.csv": target_result.coefficients,
+        "target_model_diagnostics.csv": target_result.summaries,
+        "target_model_stability.csv": target_result.stability,
     }
     written: list[Path] = []
     matrix_names = {
@@ -293,9 +326,20 @@ def _run() -> None:
         collinearity,
         relative_outputs,
     )
+    target_report_path = generate_target_report(
+        outputs / "TARGET_DRIVER_REPORT.md",
+        target_result,
+        primary.freq,
+        default_target,
+        default_predictors,
+        default_controls,
+        default_grouping,
+        default_hac_hours,
+    )
     print(f"   tables : {len(table_outputs)}")
     print(f"   figures: {len(figure_outputs)}")
     print(f"   report : {report_path.relative_to(PROJECT_ROOT)}")
+    print(f"   target : {target_report_path.relative_to(PROJECT_ROOT)}")
     print(f"\nP4 result: {rep.summary()}")
 
 

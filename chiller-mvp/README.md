@@ -14,7 +14,8 @@
 - 不內插、不使用穩態旗標，也不讀取舊 P3 的 clean／flags 產物。
 - NaN、inf 與型別溢位哨兵不參與統計，其餘量測值原樣保留。
 - 相關性不等於因果；目前不交付預測模型。
-- 多元線性回歸是後續可選的解釋型分析，本版不實作。
+- 動態多元線性模型只作目標驅動的解釋型分析；不宣稱預測能力或因果效果。
+- Tagname 說明中的能力／臨界值只供畫面參考，不參與清洗、篩選或模型選樣。
 
 ## 安裝
 
@@ -61,6 +62,7 @@ uv run streamlit run dashboard/app.py
 | `outputs/tables/` | 各方法 CSV 與 45 列 verdict | 可重建，不進 Git |
 | `outputs/figures/` | heatmap、lag、partial 等圖 | 可重建，不進 Git |
 | `outputs/CORRELATION_REPORT.md` | 自動產生的中文主報告 | 進 Git |
+| `outputs/TARGET_DRIVER_REPORT.md` | 預設目標模型的係數、診斷與限制 | 進 Git |
 | `outputs/IMPLEMENTATION_LOG.md` | 開發決策與驗收紀錄 | 進 Git |
 
 ## 分析內容
@@ -74,6 +76,9 @@ uv run streamlit run dashboard/app.py
 - 有效樣本數與 stationary block bootstrap 信賴區間
 - 每個變數配對的 verdict
 - 配對探索的分機台 OLS、Huber、LOWESS 曲線與殘差診斷
+- 可動態選目標、解釋變數、控制變數及分組方式的多元 OLS
+- 標準化係數、HAC 95% 信賴區間、動態 partial correlation、VIF 與跨機台／月份穩定性
+- Tagname 單位、說明與參考值；參考值不改變任何資料列
 
 Dashboard 與批次分析共用 `src/analysis/`，不複製統計公式。
 散點圖為效能可抽樣；「完整降頻資料」區塊採分頁顯示全部有效配對與時間桶品質欄位。

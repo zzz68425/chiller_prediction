@@ -14,8 +14,9 @@
 本專案不交付預測模型、異常偵測或最佳化。原因是目前缺少 HPC 排程、冷卻水塔頻率、
 濕球溫度等重要控制變數，將現有資料包裝成預測結果會誇大資料可支持的結論。
 
-多元線性回歸可在後續評估後加入，但定位為**解釋型統計**，不是預測模型，也不能直接
-宣稱因果。現階段只保留可擴充的模組邊界，不實作模型公式。
+多元線性回歸定位為**解釋型統計**，用來動態探索一個目標量測與多個候選變數的條件關係；
+它不是預測模型，也不能直接宣稱因果。模型必須揭露資料母體、控制變數、共線性、時間相依
+與跨機台／月份穩定性，不得用單一係數取代物理解讀。
 
 ## 2. 現行流程
 
@@ -24,7 +25,7 @@
 | P1 點位盤點 | `scripts.p1_discover_load` | `raw/**/*.csv` | 點位、檔案與資料品質 log |
 | P2 時間對齊 | `scripts.p2_align` | `raw/**/*.csv` | `data/raw_1min.parquet`、`artifacts/alignment_report.json` |
 | 分析資料準備 | `scripts.prepare_analysis` | `data/raw_1min.parquet` | `data/analysis_1min.parquet`、`artifacts/analysis_quality.json` |
-| P4 相關性分析 | `scripts.p4_correlation` | `data/analysis_1min.parquet` | CSV、PNG、`outputs/CORRELATION_REPORT.md` |
+| P4 相關性分析 | `scripts.p4_correlation` | `data/analysis_1min.parquet` | CSV、PNG、`outputs/CORRELATION_REPORT.md`、`outputs/TARGET_DRIVER_REPORT.md` |
 | 動態呈現 | `dashboard/app.py` | `data/analysis_1min.parquet` | Streamlit 互動介面 |
 
 ```mermaid
@@ -37,9 +38,9 @@ flowchart LR
     PREP["分析資料準備<br/>finite elec_kw > 0<br/>不內插、不套物理門檻"]
     ANALYSIS["data/analysis_1min.parquet<br/>machine + 10 variables"]
     QUALITY["artifacts/analysis_quality.json"]
-    P4["P4 批次分析<br/>correlation / lag / MI / VIF<br/>strata / bootstrap / verdict"]
-    TABLES["outputs/tables + figures<br/>CORRELATION_REPORT.md"]
-    UI["Streamlit Dashboard<br/>日期 / 機台 / 頻率 / X-Y"]
+    P4["P4 批次分析<br/>correlation / lag / MI / VIF<br/>verdict / target model + HAC"]
+    TABLES["outputs/tables + figures<br/>correlation + target reports"]
+    UI["Streamlit Dashboard<br/>配對探索 / 目標驅動分析"]
 
     CSV --> P1
     CSV --> P2
@@ -86,6 +87,9 @@ analysis-ready 或 imputation 產物。
 - 不做內插，不使用 COP、溫度、壓力、流量或穩態門檻篩除資料。
 - 同一分鐘若多台機器同時運轉，必須中止，不能任意選一台。
 - 跨欄位物理一致性只統計與記錄，不修改值、不篩除列。
+- Tagname 說明檔中的能力值與臨界值只作參考顯示，不得改變清洗、降頻或模型樣本。
+- Tagname 說明的 H_P／L_P 單位欄為 `kg/m³`，臨界值文字為 `kg/cm²`；未取得來源確認前
+  不自行換算，也不得據此判定有效／無效。
 
 ## 4. 時間處理
 
@@ -185,6 +189,9 @@ Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計�
 - 日期區間、機台、頻率、X／Y 變數選擇。
 - Pearson、Spearman、樣本數與散點／趨勢圖。
 - OLS、Huber、LOWESS 配對曲線、模型摘要與殘差診斷。
+- 目標驅動分析可動態選擇 Y、候選 X、控制變數、分機台／合併模型及 HAC 時數。
+- 目標模型顯示標準化係數與 HAC 95% 信賴區間、Spearman、動態 partial correlation、
+  Mutual Information、VIF、模型診斷及跨機台／月份穩定性。
 - 圖表可抽樣，但必須另提供未抽樣的完整降頻配對表；大量資料以分頁呈現，並揭露
   timestamp 為時間桶起點、桶內樣本數與完整率。
 - 落後曲線、偏相關、分箱結果與 MI。
@@ -192,15 +199,28 @@ Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計�
 - 清楚提示資料範圍、排除規則、共線性與「相關不等於因果」。
 - 大型計算使用快取；篩選條件改變時重新計算。
 
-## 8. 多元線性回歸擴充契約
+## 8. 動態目標多元分析契約
 
-若後續確認加入，建立獨立 `src/analysis/regression.py`，不得混入資料清洗。最低要求：
+目標驅動分析實作於獨立的 `src/analysis/target.py`，不得混入資料清洗或正式 verdict。
 
-- 明確指定目標與解釋變數，不自動把全部欄位塞入模型。
-- 回報原始／標準化係數、VIF、條件數、HAC 標準誤與 95% 信賴區間。
-- 回報 R²、調整後 R²與殘差診斷，但不以 R² 取代物理解讀。
-- 對高度共線的溫度與壓力變數提供替代模型，不用自動門檻盲目刪欄。
-- 報告明示遺漏變數偏誤，不宣稱預測能力或因果效果。
+- 使用者必須明確指定一個目標 Y、至少一個候選 X；控制變數、分組方式與 HAC 時數可調整。
+- 預設目標為 `thermal_kw`，預設候選為 `oa_t, cwrt`，預設分機台建模。
+- 同一模型的所有統計使用 Y、全部候選 X、實際控制欄的共同完整列，不為各係數另選樣本。
+- 分機台模式在各 machine 內擬合；合併模式應控制 machine dummy，未控制時必須警告。
+- 同時回報原始係數、標準化係數、HAC 標準誤與 95% 信賴區間；HAC 時數依分析頻率
+  換算成 lag 數，且不得超過有效樣本數。
+- Spearman、Mutual Information 與每個 X 的 partial correlation 使用相同模型母體；partial
+  必須控制其他已選 X 與控制變數。
+- 回報 R²、調整後 R²、MAE、RMSE、殘差 lag-1、VIF、條件數與矩陣秩，但不以單一診斷值
+  自動刪除變數。
+- 係數穩定性至少比較 machine 與 machine × month；方向不一致、信賴區間跨 0 或高共線性
+  都必須明示。
+- 若 `flow, chst, chrt` 被選入模型，畫面必須提醒 `thermal_kw` 的來源公式未知，不能預設它
+  與這些欄位之間是獨立量測關係。
+- Tagname 能力／臨界值只供參考顯示，任何模型都不得拿它們篩資料。
+- 批次 P4 輸出預設模型的係數、診斷、穩定性 CSV 及 `TARGET_DRIVER_REPORT.md`；Dashboard
+  的自訂模型按下執行後才計算。
+- 所有結果只描述本批樣本內條件關係，不宣稱預測表現、控制效果或因果。
 
 ## 9. 可稽核性與測試
 
@@ -209,7 +229,8 @@ Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計�
 - `outputs/IMPLEMENTATION_LOG.md` 記錄每次重整的做法、理由、偏離與驗證結果。
 - 程式不得寫死機台名稱、日期或本批筆數。
 - 測試至少涵蓋點位發現、時間對齊、停機排除、多機同跑中止、分桶不混機、lag 不跨段、
-  相關矩陣、偏相關、MI、VIF、bootstrap、verdict schema 與 Dashboard import。
+  相關矩陣、偏相關、MI、VIF、bootstrap、verdict schema、動態目標模型的共同完整列、HAC、
+  動態控制欄、共線性保留、參考值不篩資料與 Dashboard import／執行。
 
 ## 10. 驗收條件
 
@@ -217,7 +238,7 @@ Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計�
 2. `analysis_1min.parquet` 不含停機列，且沒有內插值。
 3. P4 不讀取任何已取消 P3 產物，也不需要掃描 `raw/` 才能得知機台。
 4. 所有 CSV／圖表使用一致的分析母體與頻率標記。
-5. P4 產生 45 列 verdict、信賴區間、主報告及完整執行 log。
-6. Streamlit 可啟動並對篩選後資料重新計算。
+5. P4 產生 45 列 verdict、信賴區間、相關性主報告、預設目標模型報告及完整執行 log。
+6. Streamlit 可啟動；配對探索隨篩選更新，目標模型在使用者按下執行後依選項重算。
 7. 測試全部通過；跳過項目必須有仍有效的理由。
 8. 文件、設定、程式與實際輸出一致。
