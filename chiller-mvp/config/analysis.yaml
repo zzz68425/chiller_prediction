@@ -61,6 +61,16 @@ bootstrap:
   confidence: 0.95
   seed: 0
 
+regression:
+  methods: [ols, huber, lowess]
+  default_method: ols
+  default_grouping: per_machine
+  minimum_rows: 3
+  curve_points: 200
+  huber_epsilon: 1.35
+  lowess_frac: 0.2
+  lowess_iterations: 1
+
 verdict:
   negligible_abs: 0.3
   indirect_partial_abs: 0.15

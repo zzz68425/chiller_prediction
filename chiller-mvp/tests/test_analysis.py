@@ -20,6 +20,7 @@ from src.analysis.prepare import (
     downsample,
     validate_analysis_frame,
 )
+from src.analysis.regression import fit_pair_regression
 from src.analysis.stratify import stratification_summary, stratified_correlations
 from src.analysis.uncertainty import bootstrap_correlations, effective_sample_table
 from src.analysis.verdict import verdict_table
@@ -264,6 +265,59 @@ class MethodTests(unittest.TestCase):
         )
         self.assertEqual(result.loc[0, "verdict"], "robust")
         self.assertEqual(result.loc[0, "direction"], "positive")
+
+
+class RegressionTests(unittest.TestCase):
+    def test_ols_is_fitted_separately_by_machine_on_all_rows(self) -> None:
+        index = pd.date_range("2026-01-01", periods=80, freq="15min")
+        x = np.linspace(0, 10, 80)
+        frame = pd.DataFrame(
+            {
+                MACHINE_COL: ["A"] * 40 + ["B"] * 40,
+                "x": x,
+                "y": np.r_[1 + 2 * x[:40], 30 - x[40:]],
+            },
+            index=index,
+        )
+        result = fit_pair_regression(frame, "x", "y", "ols", "per_machine", CFG)
+        summary = result.summary.set_index("group")
+        self.assertEqual(summary.loc["A", "n"], 40)
+        self.assertEqual(summary.loc["B", "n"], 40)
+        self.assertAlmostEqual(summary.loc["A", "slope"], 2.0, places=10)
+        self.assertAlmostEqual(summary.loc["B", "slope"], -1.0, places=10)
+        self.assertEqual(len(result.residuals), len(frame))
+        self.assertEqual(set(result.curves["group"]), {"A", "B"})
+
+    def test_huber_is_less_sensitive_to_one_extreme_residual(self) -> None:
+        index = pd.date_range("2026-01-01", periods=101, freq="15min")
+        x = np.r_[np.linspace(0, 5, 100), 10.0]
+        y = 1 + 2 * x
+        y[-1] = 1000.0
+        frame = pd.DataFrame(
+            {MACHINE_COL: "A", "x": x, "y": y},
+            index=index,
+        )
+        ols = fit_pair_regression(frame, "x", "y", "ols", "pooled", CFG)
+        huber = fit_pair_regression(frame, "x", "y", "huber", "pooled", CFG)
+        ols_error = abs(float(ols.summary.loc[0, "slope"]) - 2.0)
+        huber_error = abs(float(huber.summary.loc[0, "slope"]) - 2.0)
+        self.assertLess(huber_error, ols_error)
+        self.assertLess(huber_error, 0.1)
+
+    def test_lowess_keeps_nonparametric_formula_and_curved_fit(self) -> None:
+        index = pd.date_range("2026-01-01", periods=120, freq="15min")
+        x = np.linspace(-2, 2, 120)
+        frame = pd.DataFrame(
+            {MACHINE_COL: "A", "x": x, "y": x**2},
+            index=index,
+        )
+        result = fit_pair_regression(frame, "x", "y", "lowess", "pooled", CFG)
+        row = result.summary.iloc[0]
+        self.assertTrue(np.isnan(row["slope"]))
+        self.assertIn("LOWESS", row["formula"])
+        self.assertGreater(row["r_squared"], 0.95)
+        self.assertEqual(row["n"], len(frame))
+        self.assertEqual(len(result.curves), CFG["regression"]["curve_points"])
 
 
 if __name__ == "__main__":

@@ -73,5 +73,6 @@ uv run streamlit run dashboard/app.py
 - 分機台、月份 × 機台、`cwrt` 區間 × 機台
 - 有效樣本數與 stationary block bootstrap 信賴區間
 - 每個變數配對的 verdict
+- 配對探索的分機台 OLS、Huber、LOWESS 曲線與殘差診斷
 
 Dashboard 與批次分析共用 `src/analysis/`，不複製統計公式。

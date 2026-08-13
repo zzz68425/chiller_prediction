@@ -16,6 +16,7 @@ if str(_REPOSITORY_ROOT) not in sys.path:
 import numpy as np
 import pandas as pd
 import streamlit as st
+import altair as alt
 
 from src.analysis.basic import corr_matrices
 from src.analysis.explore import (
@@ -26,6 +27,7 @@ from src.analysis.explore import (
     resampled_view,
 )
 from src.analysis.prepare import MACHINE_COL, validate_analysis_frame
+from src.analysis.regression import RegressionResult, fit_pair_regression
 from src.preprocess.common import PROJECT_ROOT, load_config, resolve
 
 CONFIG_PATH = PROJECT_ROOT / "config" / "analysis.yaml"
@@ -55,12 +57,130 @@ def cached_lag(
     return pair_lag_curve(selected, x, y, cfg)
 
 
+@st.cache_data(show_spinner="計算回歸曲線…")
+def cached_regression(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machines: tuple[str, ...],
+    frequency: str,
+    x: str,
+    y: str,
+    method: str,
+    grouping: str,
+) -> RegressionResult:
+    """快取鍵完整包含資料版本與所有篩選條件。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), list(machines)
+    )
+    view = resampled_view(selected, frequency, list(cfg["variables"]["primary"]), cfg)
+    return fit_pair_regression(view, x, y, method, grouping, cfg)
+
+
 def _format_metric(value: float) -> str:
     return "—" if not np.isfinite(value) else f"{value:+.3f}"
 
 
 def _date_range(frame: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp]:
     return frame.index.min().normalize(), frame.index.max().normalize()
+
+
+def _regression_chart(
+    view: pd.DataFrame,
+    result: RegressionResult,
+    x: str,
+    y: str,
+    maximum: int,
+) -> tuple[alt.LayerChart, int]:
+    points = view[[MACHINE_COL, x, y]].dropna().rename(
+        columns={x: "x_value", y: "y_actual"}
+    )
+    index_name = points.index.name or "index"
+    points = (
+        deterministic_sample(points, maximum)
+        .reset_index()
+        .rename(columns={index_name: "timestamp"})
+    )
+    points["series"] = points[MACHINE_COL].astype(str)
+    curves = result.curves.copy()
+    curves["series"] = curves["group"].astype(str)
+
+    scatter = (
+        alt.Chart(points)
+        .mark_circle(size=24, opacity=0.28)
+        .encode(
+            x=alt.X("x_value:Q", title=x),
+            y=alt.Y("y_actual:Q", title=y),
+            color=alt.Color("series:N", title="資料／曲線"),
+            tooltip=[
+                alt.Tooltip("timestamp:T", title="時間"),
+                alt.Tooltip(f"{MACHINE_COL}:N", title="機台"),
+                alt.Tooltip("x_value:Q", title=x, format=".4g"),
+                alt.Tooltip("y_actual:Q", title=y, format=".4g"),
+            ],
+        )
+    )
+    regression_line = (
+        alt.Chart(curves)
+        .mark_line(size=3)
+        .encode(
+            x=alt.X("x_value:Q", title=x),
+            y=alt.Y("y_fitted:Q", title=y),
+            color=alt.Color("series:N", title="資料／曲線"),
+            tooltip=[
+                alt.Tooltip("group:N", title="模型群組"),
+                alt.Tooltip("x_value:Q", title=x, format=".4g"),
+                alt.Tooltip("y_fitted:Q", title="擬合值", format=".4g"),
+            ],
+        )
+    )
+    return (scatter + regression_line).properties(height=500).interactive(), len(points)
+
+
+def _residual_charts(
+    result: RegressionResult,
+    maximum: int,
+) -> tuple[alt.LayerChart, alt.LayerChart]:
+    residuals = deterministic_sample(result.residuals, maximum).copy()
+    zero = alt.Chart(pd.DataFrame({"zero": [0.0]})).mark_rule(
+        color="#737373", strokeDash=[5, 4]
+    ).encode(y="zero:Q")
+    residual_scatter = (
+        alt.Chart(residuals)
+        .mark_circle(size=20, opacity=0.3)
+        .encode(
+            x=alt.X("y_fitted:Q", title="擬合值"),
+            y=alt.Y("residual:Q", title="殘差 (實際 − 擬合)"),
+            color=alt.Color("machine:N", title="機台"),
+            tooltip=[
+                alt.Tooltip("timestamp:T", title="時間"),
+                alt.Tooltip("machine:N", title="機台"),
+                alt.Tooltip("y_fitted:Q", title="擬合值", format=".4g"),
+                alt.Tooltip("residual:Q", title="殘差", format=".4g"),
+            ],
+        )
+        .properties(height=320)
+    )
+    residual_time = (
+        alt.Chart(residuals)
+        .mark_line(opacity=0.65, strokeWidth=1)
+        .encode(
+            x=alt.X("timestamp:T", title="時間"),
+            y=alt.Y("residual:Q", title="殘差 (實際 − 擬合)"),
+            color=alt.Color("machine:N", title="機台"),
+            detail="machine:N",
+            tooltip=[
+                alt.Tooltip("timestamp:T", title="時間"),
+                alt.Tooltip("machine:N", title="機台"),
+                alt.Tooltip("residual:Q", title="殘差", format=".4g"),
+            ],
+        )
+        .properties(height=320)
+    )
+    return residual_scatter + zero, residual_time + zero
 
 
 def main() -> None:
@@ -143,19 +263,126 @@ def main() -> None:
             )
         else:
             st.caption("此配對包含 cwrt 或有效 strata 不足，因此不計算 CWRT 分箱相關。")
-        plot_data = view[[MACHINE_COL, x, y]].dropna()
-        plot_data = deterministic_sample(
-            plot_data, int(cfg["dashboard"]["scatter_max_points"])
+
+        st.divider()
+        st.subheader("回歸曲線探索")
+        control_left, control_right = st.columns(2)
+        method_labels = {"OLS": "ols", "Huber": "huber", "LOWESS": "lowess"}
+        configured_methods = [str(m) for m in cfg["regression"]["methods"]]
+        available_labels = [
+            label for label, value in method_labels.items() if value in configured_methods
+        ]
+        default_method = str(cfg["regression"]["default_method"])
+        default_label = next(
+            label for label, value in method_labels.items() if value == default_method
         )
-        st.scatter_chart(
-            plot_data,
-            x=x,
-            y=y,
-            color=MACHINE_COL,
+        with control_left:
+            regression_label = st.radio(
+                "回歸方法",
+                available_labels,
+                index=available_labels.index(default_label),
+                horizontal=True,
+                help="OLS 是基準直線；Huber 降低大殘差影響；LOWESS 只描述非線性形狀。",
+            )
+        with control_right:
+            grouping_label = st.radio(
+                "模型分組",
+                ["分機台", "合併"],
+                index=0 if cfg["regression"]["default_grouping"] == "per_machine" else 1,
+                horizontal=True,
+                help="分機台是預設；合併線可能混入機台與季節差異。",
+            )
+        regression_method = method_labels[regression_label]
+        regression_grouping = "per_machine" if grouping_label == "分機台" else "pooled"
+        if regression_grouping == "pooled" and len(selected_machines) > 1:
+            st.warning("合併模型沒有控制 machine，可能混入機台、季節與負載範圍差異。")
+
+        regression = cached_regression(
+            str(path),
+            path.stat().st_mtime_ns,
+            str(start),
+            str(end_exclusive),
+            tuple(selected_machines),
+            frequency,
+            x,
+            y,
+            regression_method,
+            regression_grouping,
+        )
+        for warning in regression.warnings:
+            st.warning(warning)
+        if not regression.curves.empty:
+            chart, plotted = _regression_chart(
+                view,
+                regression,
+                x,
+                y,
+                int(cfg["dashboard"]["scatter_max_points"]),
+            )
+            st.altair_chart(chart, width="stretch")
+            st.caption(
+                f"散點最多顯示 {plotted:,} 點；回歸使用完整有效配對。"
+                "模型方向是 Y 對 X；反轉 X/Y 會得到不同模型。"
+                "這些曲線是樣本內描述，不是預測或因果效果。"
+            )
+
+        st.markdown("#### 模型摘要")
+        summary_columns = [
+            "group", "n", "formula", "intercept", "slope", "r_squared", "mae",
+            "rmse", "residual_lag1", "status",
+        ]
+        display_summary = regression.summary.copy()
+        for coefficient in ("intercept", "slope"):
+            display_summary[coefficient] = display_summary[coefficient].map(
+                lambda value: "—" if not np.isfinite(value) else f"{value:.4f}"
+            )
+        display_summary["status"] = display_summary["status"].replace(
+            {
+                "ok": "正常",
+                "insufficient_rows": "資料不足",
+                "constant_x": "X 無變異",
+                "constant_y": "Y 無變異",
+            }
+        )
+        st.dataframe(
+            display_summary[summary_columns],
             width="stretch",
-            height=500,
+            hide_index=True,
+            column_config={
+                "group": "機台／群組",
+                "n": st.column_config.NumberColumn("n", format="%d"),
+                "formula": "公式／平滑設定",
+                "intercept": "截距",
+                "slope": "斜率",
+                "r_squared": st.column_config.NumberColumn("樣本內 R²", format="%.4f"),
+                "mae": st.column_config.NumberColumn("MAE", format="%.4f"),
+                "rmse": st.column_config.NumberColumn("RMSE", format="%.4f"),
+                "residual_lag1": st.column_config.NumberColumn(
+                    "殘差 lag-1", format="%.4f"
+                ),
+                "status": "狀態",
+            },
         )
-        st.caption(f"圖上顯示 {len(plot_data):,} 點；上方統計使用完整 {metrics.n:,} 組配對。")
+        if regression_method == "lowess":
+            st.info("LOWESS 是非參數平滑，因此沒有單一截距或斜率；R²只描述本批樣本內貼合度。")
+        else:
+            st.caption("第一階段不顯示傳統 p-value／信賴帶；時間相依下需用 HAC 或 block bootstrap 才能正式推論。")
+
+        with st.expander("殘差診斷", expanded=False):
+            if regression.residuals.empty:
+                st.info("目前沒有可診斷的殘差。")
+            else:
+                residual_left, residual_right = st.columns(2)
+                residual_scatter, residual_time = _residual_charts(
+                    regression,
+                    int(cfg["dashboard"]["scatter_max_points"]),
+                )
+                with residual_left:
+                    st.altair_chart(residual_scatter, width="stretch")
+                    st.caption("若殘差隨擬合值呈漏斗或曲線，線性與同方差假設可能不合適。")
+                with residual_right:
+                    st.altair_chart(residual_time, width="stretch")
+                    st.caption("殘差長時間同方向或 lag-1 偏高，代表時間相依仍存在。")
 
     with matrix_tab:
         method = st.radio("矩陣方法", ["Spearman", "Pearson"], horizontal=True)

@@ -20,6 +20,8 @@ dependencies = [
     "arch>=7.0",             # StationaryBootstrap
     "pyyaml>=6.0.3",         # preprocess.yaml / analysis.yaml
     "streamlit>=1.59.1",
+    "altair>=6.2.2",
+    "statsmodels>=0.14.6",
 ]
 
 [dependency-groups]

@@ -177,7 +177,7 @@ Streamlit AppTest 可完整渲染 1 個標題、5 個分頁與 10 個指標，�
 
 ## 9. 測試
 
-舊測試主要驗證 P3 補值、穩態及門檻，已改成 25 項現行測試：
+舊測試主要驗證 P3 補值、穩態及門檻，已改成 28 項現行測試：
 
 - 點位與任意機台名稱自動發現。
 - 必要／選配點位。
@@ -186,9 +186,10 @@ Streamlit AppTest 可完整渲染 1 個標題、5 個分頁與 10 個指標，�
 - 多機同跑中止、分桶不混機。
 - lag 不跨時間缺口、主要母體由資料推導。
 - Pearson／Spearman、partial、MI、VIF、分層、bootstrap、verdict schema。
+- OLS 分機台斜率、Huber 離群值穩健性與 LOWESS 非線性契約。
 - Dashboard 安全 import。
 
-目前結果：**25/25 通過，0 skipped**。
+目前結果：**28/28 通過，0 skipped**。
 
 ## 10. 尚未做與限制
 
@@ -206,3 +207,38 @@ Streamlit AppTest 可完整渲染 1 個標題、5 個分頁與 10 個指標，�
 - 新增隔離回歸測試，模擬只有 `dashboard/` 位於腳本搜尋起點的情況。
 - 使用實際 CLI 啟動並由瀏覽器載入完整頁面驗證：標題、篩選器、10 個指標與散點圖
   均完成渲染，沒有 `ModuleNotFoundError` 或瀏覽器 console error。
+
+## 12. 第一階段配對回歸曲線
+
+### 做了什麼
+
+- 新增 `src/analysis/regression.py`，與資料清洗及正式 P4 verdict 分離。
+- 加入 OLS 基準直線、Huber robust 直線與 LOWESS 非參數平滑。
+- 預設依 machine 分開擬合；另提供 pooled 探索模式並顯示混合偏誤警告。
+- OLS／Huber 回報原始單位公式、截距與斜率；LOWESS 明確不提供單一線性係數。
+- 三種方法都輸出 n、樣本內 R²、MAE、RMSE、殘差平均、標準差與 lag-1。
+- 回歸模型使用目前篩選後的完整有效配對；10,000 點上限只用於散點與殘差畫圖。
+- Dashboard 以 Altair 疊加散點與曲線，並新增 fitted-vs-residual、residual-vs-time。
+- 快取鍵包含 parquet 修改時間、日期、機台、頻率、X/Y、方法與分組；相同條件不重算。
+- `altair`、`statsmodels` 改列為直接依賴，並同步 `uv.lock`、`requirements.txt`。
+
+### 想法與限制
+
+- X/Y 回歸具有方向性，Y 對 X 與 X 對 Y 是不同模型；畫面已明確提示。
+- Huber 的 epsilon 是損失函式設定，不會刪除或改寫資料，不是清洗 threshold。
+- LOWESS 用來探索彎曲與飽和形狀；其 R² 只表示本批樣本內貼合度。
+- 第一階段不輸出傳統 p-value 或 naive 信賴帶；時間序列正式推論仍需 HAC 或
+  stationary block bootstrap。
+- 本功能不改變 `analysis_1min.parquet`，也不加入多元迴歸、預測或因果宣稱。
+
+### 真實資料效能與範例
+
+完整日期、15 分鐘、`elec_kw → thermal_kw`、分機台模式：
+
+| 方法 | 計算時間 | CH4 slope | CH5 slope |
+|---|---:|---:|---:|
+| OLS | 約 0.18 秒 | 0.371 | 2.125 |
+| Huber | 約 0.31 秒 | 0.381 | 2.299 |
+| LOWESS | 約 0.32 秒 | 不適用 | 不適用 |
+
+上述數字只證明功能與效能，不代表兩台機台存在可直接比較的因果效率差異。
