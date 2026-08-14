@@ -309,6 +309,8 @@ AppTest 已實際按下執行按鈕並完成模型，顯示 20,348 筆完整列�
 - Dashboard 只保留「OLS 線性回歸」與「相關矩陣」兩個分頁。
 - Huber、LOWESS、Lag、Partial、CWRT 分箱、MI、Verdict、資料品質及多元目標分析的後端
   與批次輸出保留；原 Dashboard 區塊暫停，不會建立分頁或執行計算。
+- Streamlit 會把函式內獨立的多行字串透過 magic 自動渲染；停用區塊因此改為指派給未使用
+  變數，保留原 UI 程式但不顯示「暫停顯示」等內部註解文字。
 
 ### OLS 算式
 

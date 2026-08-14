@@ -478,7 +478,7 @@ def main() -> None:
                     st.altair_chart(residual_time, width="stretch")
                     st.caption("殘差長時間同方向或 lag-1 偏高，代表時間相依仍存在。")
 
-    """
+    _DISABLED_TARGET_UI = r"""
     暫停顯示：多元目標分析 UI。後端 src/analysis/target.py 仍保留。
     with target_tab:
         st.subheader("動態目標變數分析")
@@ -773,7 +773,7 @@ def main() -> None:
             "沒有套用 Tagname 臨界值，也不標示超限點。"
         )
 
-    """
+    _DISABLED_OTHER_UI = r"""
     暫停顯示：Lag、Verdict 與資料品質 UI；批次分析與產物仍保留。
     with lag_tab:
         curve, optimum = cached_lag(
