@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -23,8 +22,6 @@ from src.analysis.basic import corr_matrices
 from src.analysis.explore import (
     deterministic_sample,
     filter_period_and_machines,
-    pair_lag_curve,
-    pair_metrics,
     resampled_view,
 )
 from src.analysis.prepare import (
@@ -34,11 +31,6 @@ from src.analysis.prepare import (
     validate_analysis_frame,
 )
 from src.analysis.regression import RegressionResult, fit_pair_regression
-from src.analysis.target import (
-    TargetAnalysisResult,
-    fit_target_analysis,
-    reference_table,
-)
 from src.preprocess.common import PROJECT_ROOT, load_config, resolve
 
 CONFIG_PATH = PROJECT_ROOT / "config" / "analysis.yaml"
@@ -48,24 +40,6 @@ CONFIG_PATH = PROJECT_ROOT / "config" / "analysis.yaml"
 def load_analysis(path: str, modified_ns: int) -> pd.DataFrame:
     del modified_ns  # 只用來讓檔案更新時 cache key 改變
     return pd.read_parquet(path)
-
-
-@st.cache_data(show_spinner="計算落後相關…")
-def cached_lag(
-    path: str,
-    modified_ns: int,
-    start: str,
-    end_exclusive: str,
-    machines: tuple[str, ...],
-    x: str,
-    y: str,
-) -> tuple[pd.DataFrame, pd.Series]:
-    cfg = load_config(CONFIG_PATH)
-    frame = load_analysis(path, modified_ns)
-    selected = filter_period_and_machines(
-        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), list(machines)
-    )
-    return pair_lag_curve(selected, x, y, cfg)
 
 
 @st.cache_data(show_spinner="計算回歸曲線…")
@@ -91,41 +65,16 @@ def cached_regression(
     return fit_pair_regression(view, x, y, method, grouping, cfg)
 
 
-@st.cache_data(show_spinner="計算動態目標模型…")
-def cached_target_analysis(
-    path: str,
-    modified_ns: int,
-    start: str,
-    end_exclusive: str,
-    machines: tuple[str, ...],
-    frequency: str,
-    target: str,
-    predictors: tuple[str, ...],
-    controls: tuple[str, ...],
-    grouping: str,
-    hac_hours: int,
-) -> TargetAnalysisResult:
-    """只有按下執行後才計算；cache key 包含資料版本與完整模型設定。"""
-    cfg = load_config(CONFIG_PATH)
-    frame = load_analysis(path, modified_ns)
-    selected = filter_period_and_machines(
-        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), list(machines)
-    )
-    view = resampled_view(selected, frequency, list(cfg["variables"]["primary"]), cfg)
-    return fit_target_analysis(
-        view,
-        target,
-        list(predictors),
-        list(controls),
-        grouping,
-        frequency,
-        hac_hours,
-        cfg,
-    )
-
-
 def _format_metric(value: float) -> str:
     return "—" if not np.isfinite(value) else f"{value:+.3f}"
+
+
+def _variable_display(cfg: dict, variable: str) -> str:
+    """顯示程式欄名對應的實際量測名稱與單位。"""
+    item = cfg.get("variables", {}).get("metadata", {}).get(variable, {})
+    label = str(item.get("label", variable))
+    unit = str(item.get("unit", "—"))
+    return f"{label} ({unit})" if unit and unit != "—" else label
 
 
 def _date_range(frame: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -169,6 +118,8 @@ def _regression_chart(
     result: RegressionResult,
     x: str,
     y: str,
+    x_label: str,
+    y_label: str,
     maximum: int,
 ) -> tuple[alt.LayerChart, int]:
     points = view[[MACHINE_COL, x, y]].dropna().rename(
@@ -188,14 +139,14 @@ def _regression_chart(
         alt.Chart(points)
         .mark_circle(size=24, opacity=0.28)
         .encode(
-            x=alt.X("x_value:Q", title=x),
-            y=alt.Y("y_actual:Q", title=y),
+            x=alt.X("x_value:Q", title=x_label),
+            y=alt.Y("y_actual:Q", title=y_label),
             color=alt.Color("series:N", title="資料／曲線"),
             tooltip=[
                 alt.Tooltip("timestamp:T", title="時間"),
                 alt.Tooltip(f"{MACHINE_COL}:N", title="機台"),
-                alt.Tooltip("x_value:Q", title=x, format=".4g"),
-                alt.Tooltip("y_actual:Q", title=y, format=".4g"),
+                alt.Tooltip("x_value:Q", title=x_label, format=".4g"),
+                alt.Tooltip("y_actual:Q", title=y_label, format=".4g"),
             ],
         )
     )
@@ -203,12 +154,12 @@ def _regression_chart(
         alt.Chart(curves)
         .mark_line(size=3)
         .encode(
-            x=alt.X("x_value:Q", title=x),
-            y=alt.Y("y_fitted:Q", title=y),
+            x=alt.X("x_value:Q", title=x_label),
+            y=alt.Y("y_fitted:Q", title=y_label),
             color=alt.Color("series:N", title="資料／曲線"),
             tooltip=[
                 alt.Tooltip("group:N", title="模型群組"),
-                alt.Tooltip("x_value:Q", title=x, format=".4g"),
+                alt.Tooltip("x_value:Q", title=x_label, format=".4g"),
                 alt.Tooltip("y_fitted:Q", title="擬合值", format=".4g"),
             ],
         )
@@ -259,46 +210,6 @@ def _residual_charts(
     return residual_scatter + zero, residual_time + zero
 
 
-def _target_forest_chart(coefficients: pd.DataFrame) -> alt.LayerChart:
-    """標準化係數及 HAC 95% CI；CI 跨 0 者以灰色標示。"""
-    plot = coefficients.replace([np.inf, -np.inf], np.nan).dropna(
-        subset=["standardized_coefficient", "hac_ci_low", "hac_ci_high"]
-    ).copy()
-    plot["series"] = plot["predictor"] + " · " + plot["group"].astype(str)
-    plot["ci_status"] = np.where(plot["ci_crosses_zero"], "CI 跨 0", "CI 未跨 0")
-    y = alt.Y("series:N", title=None, sort=None)
-    color = alt.Color(
-        "ci_status:N",
-        title="HAC 95% CI",
-        scale=alt.Scale(domain=["CI 未跨 0", "CI 跨 0"], range=["#2563EB", "#9CA3AF"]),
-    )
-    intervals = alt.Chart(plot).mark_rule(strokeWidth=3).encode(
-        x=alt.X("hac_ci_low:Q", title="標準化係數 β（HAC 95% CI）"),
-        x2="hac_ci_high:Q",
-        y=y,
-        color=color,
-        tooltip=[
-            alt.Tooltip("group:N", title="機台／群組"),
-            alt.Tooltip("predictor:N", title="變數"),
-            alt.Tooltip("standardized_coefficient:Q", title="β", format="+.4f"),
-            alt.Tooltip("hac_ci_low:Q", title="CI 下限", format="+.4f"),
-            alt.Tooltip("hac_ci_high:Q", title="CI 上限", format="+.4f"),
-            alt.Tooltip("vif:Q", title="VIF", format=".3f"),
-        ],
-    )
-    points = alt.Chart(plot).mark_point(filled=True, size=90).encode(
-        x="standardized_coefficient:Q",
-        y=y,
-        color=color,
-    )
-    zero = alt.Chart(pd.DataFrame({"zero": [0.0]})).mark_rule(
-        color="#111827", strokeDash=[5, 4]
-    ).encode(x="zero:Q")
-    return (zero + intervals + points).properties(
-        height=max(280, 38 * len(plot))
-    )
-
-
 def main() -> None:
     st.set_page_config(page_title="Chiller Correlation Explorer", layout="wide")
     cfg = load_config(CONFIG_PATH)
@@ -334,9 +245,19 @@ def main() -> None:
             frequencies,
             index=frequencies.index(default_frequency),
         )
-        x = st.selectbox("X 變數", variables, index=0)
+        x = st.selectbox(
+            "X 變數",
+            variables,
+            index=0,
+            format_func=lambda value: _variable_display(cfg, value),
+        )
         y_options = [variable for variable in variables if variable != x]
-        y = st.selectbox("Y 變數", y_options, index=0)
+        y = st.selectbox(
+            "Y 變數",
+            y_options,
+            index=0,
+            format_func=lambda value: _variable_display(cfg, value),
+        )
 
     if len(selected_dates) != 2 or not selected_machines:
         st.info("請選擇完整日期區間與至少一台機台。")
@@ -353,62 +274,33 @@ def main() -> None:
     if len(view) < 3:
         st.warning("降頻後資料不足。")
         st.stop()
-    metrics = pair_metrics(view, x, y, cfg)
+    correlations = corr_matrices(view, variables, frequency)
+    pair_n = int(correlations.n_pairwise.loc[x, y])
+    pearson_r = float(correlations.pearson.loc[x, y])
+    spearman_r = float(correlations.spearman.loc[x, y])
+    x_label = _variable_display(cfg, x)
+    y_label = _variable_display(cfg, y)
 
-    overview, target_tab, matrix_tab, lag_tab, verdict_tab, quality_tab = st.tabs(
-        ["配對探索", "目標驅動分析", "相關矩陣", "Lag", "完整 Verdict", "資料品質"]
-    )
+    # 現階段只開放單變數 OLS 與相關矩陣。Lag、Partial、MI、Verdict、品質頁與
+    # 多元目標分析的後端程式仍保留，但不在 Dashboard 建立分頁或觸發計算。
+    overview, matrix_tab = st.tabs(["OLS 線性回歸", "相關矩陣"])
 
     with overview:
-        columns = st.columns(6)
-        columns[0].metric("有效配對 n", f"{metrics.n:,}")
-        columns[1].metric("Pearson", _format_metric(metrics.pearson_r))
-        columns[2].metric("Spearman", _format_metric(metrics.spearman_r))
-        columns[3].metric("Partial", _format_metric(metrics.partial_r))
-        columns[4].metric("CWRT 分箱", _format_metric(metrics.binned_r))
-        columns[5].metric("Mutual Information", f"{metrics.mutual_information:.3f}")
-        st.caption(
-            "Partial 實際控制："
-            + (", ".join(metrics.covariates_used) if metrics.covariates_used else "無")
-        )
-        if metrics.binned_bins:
-            agreement = "一致" if metrics.binned_agrees_partial else "不一致"
-            st.caption(
-                f"CWRT × machine 分箱共 {metrics.binned_bins} 個有效 strata；"
-                f"與 Partial 在設定容差內{agreement}。"
-            )
-        else:
-            st.caption("此配對包含 cwrt 或有效 strata 不足，因此不計算 CWRT 分箱相關。")
+        columns = st.columns(3)
+        columns[0].metric("有效配對 n", f"{pair_n:,}")
+        columns[1].metric("Pearson", _format_metric(pearson_r))
+        columns[2].metric("Spearman", _format_metric(spearman_r))
 
         st.divider()
-        st.subheader("回歸曲線探索")
-        control_left, control_right = st.columns(2)
-        method_labels = {"OLS": "ols", "Huber": "huber", "LOWESS": "lowess"}
-        configured_methods = [str(m) for m in cfg["regression"]["methods"]]
-        available_labels = [
-            label for label, value in method_labels.items() if value in configured_methods
-        ]
-        default_method = str(cfg["regression"]["default_method"])
-        default_label = next(
-            label for label, value in method_labels.items() if value == default_method
+        st.subheader("OLS 線性回歸")
+        grouping_label = st.radio(
+            "模型分組",
+            ["分機台", "合併"],
+            index=0 if cfg["regression"]["default_grouping"] == "per_machine" else 1,
+            horizontal=True,
+            help="分機台是預設；合併線可能混入機台與季節差異。",
         )
-        with control_left:
-            regression_label = st.radio(
-                "回歸方法",
-                available_labels,
-                index=available_labels.index(default_label),
-                horizontal=True,
-                help="OLS 是基準直線；Huber 降低大殘差影響；LOWESS 只描述非線性形狀。",
-            )
-        with control_right:
-            grouping_label = st.radio(
-                "模型分組",
-                ["分機台", "合併"],
-                index=0 if cfg["regression"]["default_grouping"] == "per_machine" else 1,
-                horizontal=True,
-                help="分機台是預設；合併線可能混入機台與季節差異。",
-            )
-        regression_method = method_labels[regression_label]
+        regression_method = "ols"
         regression_grouping = "per_machine" if grouping_label == "分機台" else "pooled"
         if regression_grouping == "pooled" and len(selected_machines) > 1:
             st.warning("合併模型沒有控制 machine，可能混入機台、季節與負載範圍差異。")
@@ -433,6 +325,8 @@ def main() -> None:
                 regression,
                 x,
                 y,
+                x_label,
+                y_label,
                 int(cfg["dashboard"]["scatter_max_points"]),
             )
             st.altair_chart(chart, width="stretch")
@@ -441,6 +335,25 @@ def main() -> None:
                 "模型方向是 Y 對 X；反轉 X/Y 會得到不同模型。"
                 "這些曲線是樣本內描述，不是預測或因果效果。"
             )
+
+        st.markdown("#### 實際 OLS 算式")
+        successful_formulas = regression.summary[regression.summary["status"] == "ok"]
+        if successful_formulas.empty:
+            st.info("目前條件沒有可顯示的 OLS 算式。")
+        else:
+            for row in successful_formulas.itertuples(index=False):
+                st.markdown(f"**{row.group}**")
+                st.code(row.formula, language=None)
+        x_unit = str(
+            cfg.get("variables", {}).get("metadata", {}).get(x, {}).get("unit", "—")
+        )
+        y_unit = str(
+            cfg.get("variables", {}).get("metadata", {}).get(y, {}).get("unit", "—")
+        )
+        st.caption(
+            f"算式採 Y = a × X + b；a 的單位為 {y_unit}/{x_unit}，"
+            f"b 的單位為 {y_unit}。係數使用完整有效配對，不使用散點抽樣。"
+        )
 
         complete_table = _complete_pair_table(view, x, y)
         with st.expander(
@@ -492,8 +405,8 @@ def main() -> None:
                         "時間桶起點", format="YYYY-MM-DD HH:mm:ss"
                     ),
                     MACHINE_COL: "機台",
-                    x: x,
-                    y: y,
+                    x: x_label,
+                    y: y_label,
                     N_SAMPLES_COL: st.column_config.NumberColumn(
                         "桶內樣本數", format="%d"
                     ),
@@ -532,9 +445,9 @@ def main() -> None:
             column_config={
                 "group": "機台／群組",
                 "n": st.column_config.NumberColumn("n", format="%d"),
-                "formula": "公式／平滑設定",
-                "intercept": "截距",
-                "slope": "斜率",
+                "formula": "實際算式（Y = a × X + b）",
+                "intercept": f"截距 b ({y_unit})",
+                "slope": f"斜率 a ({y_unit}/{x_unit})",
                 "r_squared": st.column_config.NumberColumn("樣本內 R²", format="%.4f"),
                 "mae": st.column_config.NumberColumn("MAE", format="%.4f"),
                 "rmse": st.column_config.NumberColumn("RMSE", format="%.4f"),
@@ -544,10 +457,10 @@ def main() -> None:
                 "status": "狀態",
             },
         )
-        if regression_method == "lowess":
-            st.info("LOWESS 是非參數平滑，因此沒有單一截距或斜率；R²只描述本批樣本內貼合度。")
-        else:
-            st.caption("第一階段不顯示傳統 p-value／信賴帶；時間相依下需用 HAC 或 block bootstrap 才能正式推論。")
+        st.caption(
+            "目前只呈現單變數 OLS。R²、MAE 與 RMSE 都是本批樣本內描述；"
+            "公式不代表未來預測或因果效果。"
+        )
 
         with st.expander("殘差診斷", expanded=False):
             if regression.residuals.empty:
@@ -565,6 +478,8 @@ def main() -> None:
                     st.altair_chart(residual_time, width="stretch")
                     st.caption("殘差長時間同方向或 lag-1 偏高，代表時間相依仍存在。")
 
+    """
+    暫停顯示：多元目標分析 UI。後端 src/analysis/target.py 仍保留。
     with target_tab:
         st.subheader("動態目標變數分析")
         st.caption(
@@ -838,15 +753,28 @@ def main() -> None:
                         "不進行數值比較；所有參考值均不參與清洗、模型或樣本排除。"
                     )
 
+    """
+
     with matrix_tab:
         method = st.radio("矩陣方法", ["Spearman", "Pearson"], horizontal=True)
-        result = corr_matrices(view, variables, frequency)
-        matrix = result.spearman if method == "Spearman" else result.pearson
+        matrix = correlations.spearman if method == "Spearman" else correlations.pearson
+        display_names = {
+            variable: _variable_display(cfg, variable) for variable in variables
+        }
+        display_matrix = matrix.rename(index=display_names, columns=display_names)
         st.dataframe(
-            matrix.style.background_gradient(cmap="RdBu_r", vmin=-1, vmax=1).format("{:.3f}"),
+            display_matrix.style.background_gradient(
+                cmap="RdBu_r", vmin=-1, vmax=1
+            ).format("{:.3f}"),
             width="stretch",
         )
+        st.caption(
+            f"矩陣使用目前篩選後的 {frequency} 資料與 pairwise dropna；"
+            "沒有套用 Tagname 臨界值，也不標示超限點。"
+        )
 
+    """
+    暫停顯示：Lag、Verdict 與資料品質 UI；批次分析與產物仍保留。
     with lag_tab:
         curve, optimum = cached_lag(
             str(path),
@@ -909,6 +837,7 @@ def main() -> None:
             st.subheader("完整批次清洗紀錄")
             st.json(quality, expanded=False)
         st.warning("Dashboard 顯示的是統計關聯，不可直接解讀成控制效果或因果關係。")
+    """
 
 
 if __name__ == "__main__":

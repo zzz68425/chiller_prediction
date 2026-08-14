@@ -1,8 +1,7 @@
 """配對探索用回歸曲線；不參與資料清洗，也不宣稱預測或因果效果。
 
-第一階段只提供三種單一 X／Y 方法：OLS 基準線、Huber robust 直線與 LOWESS
-非參數平滑。每一種方法都使用目前篩選後的完整有效配對；抽樣只發生在 Dashboard
-畫散點與殘差圖時。
+後端保留 OLS、Huber 與 LOWESS，現行 Dashboard 只啟用單一 X／Y 的 OLS。
+每一種方法都使用目前篩選後的完整有效配對；抽樣只發生在 Dashboard 畫圖時。
 """
 
 from __future__ import annotations
@@ -45,13 +44,33 @@ def _curve_grid(x: np.ndarray, points: int) -> np.ndarray:
     return np.linspace(float(np.min(x)), float(np.max(x)), max(2, points))
 
 
-def _formula(y_name: str, x_name: str, intercept: float, slope: float) -> str:
-    sign = "+" if slope >= 0 else "−"
-    return f"{y_name} = {intercept:.6g} {sign} {abs(slope):.6g} × {x_name}"
+def _display_variable(cfg: dict, name: str) -> tuple[str, str]:
+    """將程式欄名換成 Tagname 中文名稱與單位；未知欄位保留原名。"""
+    item = cfg.get("variables", {}).get("metadata", {}).get(name, {})
+    label = str(item.get("label", name))
+    unit = str(item.get("unit", "—"))
+    display = f"{label} ({unit})" if unit and unit != "—" else label
+    return display, unit
+
+
+def _formula(
+    y_name: str,
+    x_name: str,
+    intercept: float,
+    slope: float,
+    y_unit: str = "—",
+) -> str:
+    """以 Y = a × X + b 順序顯示原始尺度 OLS 算式。"""
+    sign = "+" if intercept >= 0 else "−"
+    constant_unit = f" {y_unit}" if y_unit and y_unit != "—" else ""
+    return (
+        f"{y_name} = {slope:.6g} × {x_name} {sign} "
+        f"{abs(intercept):.6g}{constant_unit}"
+    )
 
 
 def _fit_ols(x: np.ndarray, y: np.ndarray, points: int,
-             x_name: str, y_name: str) -> _Fit:
+             x_name: str, y_name: str, y_unit: str = "—") -> _Fit:
     design = np.column_stack([np.ones(len(x)), x])
     intercept, slope = np.linalg.lstsq(design, y, rcond=None)[0]
     fitted = intercept + slope * x
@@ -62,7 +81,9 @@ def _fit_ols(x: np.ndarray, y: np.ndarray, points: int,
         curve_y=intercept + slope * grid,
         intercept=float(intercept),
         slope=float(slope),
-        formula=_formula(y_name, x_name, float(intercept), float(slope)),
+        formula=_formula(
+            y_name, x_name, float(intercept), float(slope), y_unit
+        ),
     )
 
 
@@ -174,6 +195,8 @@ def fit_pair_regression(
         raise ValueError(f"回歸資料缺少欄位：{missing}")
 
     settings = cfg["regression"]
+    x_display, _ = _display_variable(cfg, x_name)
+    y_display, y_unit = _display_variable(cfg, y_name)
     points = int(settings["curve_points"])
     minimum = int(settings["minimum_rows"])
     source = frame[[MACHINE_COL, x_name, y_name]].replace([np.inf, -np.inf], np.nan)
@@ -226,7 +249,7 @@ def fit_pair_regression(
         x = work[x_name].to_numpy(float)
         y = work[y_name].to_numpy(float)
         if method == "ols":
-            fit = _fit_ols(x, y, points, x_name, y_name)
+            fit = _fit_ols(x, y, points, x_display, y_display, y_unit)
         elif method == "huber":
             fit = _fit_huber(
                 x, y, points, x_name, y_name, float(settings["huber_epsilon"])

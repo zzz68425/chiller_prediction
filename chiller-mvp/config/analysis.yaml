@@ -13,7 +13,7 @@ input:
 
 variables:
   primary: [elec_kw, thermal_kw, flow, chst, chrt, cwst, cwrt, h_p, l_p, oa_t]
-  # 中文說明、單位及參考值依 tagname 說明_v2.xlsx；reference 只顯示，不篩資料。
+  # 中文說明、單位及參考值依 tagname 說明_v2.xlsx；reference 目前停用、不顯示、不篩資料。
   metadata:
     elec_kw:
       source_item: kW
@@ -127,7 +127,7 @@ target_analysis:
   stability_sign_epsilon: 0.05
   # thermal_kw 來源只說明為製冷量，沒有提供公式；以下只用來顯示語意警告。
   possible_thermal_measurements: [flow, chst, chrt]
-  reference_limits_mode: display_only
+  reference_limits_mode: inactive
 
 verdict:
   negligible_abs: 0.3
@@ -140,6 +140,8 @@ verdict:
   sign_eps: 0.05
 
 dashboard:
+  # 現階段 UI 只顯示單變數 OLS 與相關矩陣；其他分析後端保留但不建立分頁。
+  visible_analysis: [ols, correlation_matrix]
   default_frequency: 15min
   scatter_max_points: 10000
   full_table_page_sizes: [100, 500, 1000, 5000]

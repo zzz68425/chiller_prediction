@@ -47,7 +47,7 @@ def generate_target_report(
         f"- 頻率：`{frequency}`",
         f"- HAC 時間窗：{hac_hours} 小時",
         "- 所有係數使用各模型群組內相同的 complete-case 資料列。",
-        "- Tagname 臨界值只作來源參考，不參與清洗、排除或模型估計。",
+        "- Tagname 臨界值目前停用，不參與清洗、排除、模型估計或超限標示。",
         "",
         "## 模型摘要",
         "",

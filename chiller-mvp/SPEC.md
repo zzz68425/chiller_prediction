@@ -40,7 +40,7 @@ flowchart LR
     QUALITY["artifacts/analysis_quality.json"]
     P4["P4 批次分析<br/>correlation / lag / MI / VIF<br/>verdict / target model + HAC"]
     TABLES["outputs/tables + figures<br/>correlation + target reports"]
-    UI["Streamlit Dashboard<br/>配對探索 / 目標驅動分析"]
+    UI["Streamlit Dashboard<br/>單變數 OLS / 相關矩陣"]
 
     CSV --> P1
     CSV --> P2
@@ -169,34 +169,32 @@ Verdict 是分析結果的最後彙整，不是清洗步驟。每一配對依序
 `ci_crosses_zero` 等並列旗標。只有 `robust` 可直接描述為穩健正／反相關；其他類別必須
 附帶限制，所有結果都不得直接寫成因果。
 
-### 6.7 第一階段配對回歸曲線
+### 6.7 單變數 OLS 回歸
 
-配對探索可把目前選定的 Y 對 X 擬合成曲線，但不得混入清洗或改寫正式 verdict：
+Dashboard 可把目前選定的 Y 對 X 擬合成 OLS 直線，但不得混入清洗或改寫正式 verdict：
 
-- 方法限定為 OLS 基準直線、Huber robust 直線及 LOWESS 非參數平滑。
+- 現行介面只啟用 OLS；Huber 與 LOWESS 後端保留但不顯示、不執行。
 - 預設按 machine 分別擬合；pooled 僅供探索，必須提示可能混入機台、季節與負載差異。
 - 模型使用目前日期、機台與頻率下的全部有效 X/Y 配對；10,000 點上限只適用於畫圖。
-- OLS／Huber 回報原始單位的公式、截距與斜率；LOWESS 不得偽造單一線性係數。
-- 三種方法都回報 n、樣本內 R²、MAE、RMSE、殘差平均、標準差與連續區段 lag-1。
+- OLS 必須回報 `Y = a × X + b`、截距與斜率，並把程式欄名換成實際中文量測名稱與單位。
+- OLS 回報 n、樣本內 R²、MAE、RMSE、殘差平均、標準差與連續區段 lag-1。
 - 顯示 fitted-vs-residual 與 residual-vs-time，協助辨識非線性、異方差與時間相依。
-- 第一階段不顯示傳統 p-value 或 naive 信賴帶；正式推論等待 HAC／block bootstrap。
-- 這些結果是樣本內形狀探索，不是未來預測、控制效果或因果估計。
+- 不顯示傳統 p-value 或 naive 信賴帶；結果是樣本內線性描述，不是未來預測、控制效果
+  或因果估計。
 
 ## 7. Dashboard
 
-Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計邏輯。至少提供：
+Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計邏輯。現行介面只提供：
 
 - 日期區間、機台、頻率、X／Y 變數選擇。
-- Pearson、Spearman、樣本數與散點／趨勢圖。
-- OLS、Huber、LOWESS 配對曲線、模型摘要與殘差診斷。
-- 目標驅動分析可動態選擇 Y、候選 X、控制變數、分機台／合併模型及 HAC 時數。
-- 目標模型顯示標準化係數與 HAC 95% 信賴區間、Spearman、動態 partial correlation、
-  Mutual Information、VIF、模型診斷及跨機台／月份穩定性。
+- 單變數 OLS 的散點、直線、實際中文算式、模型摘要與殘差診斷。
+- Pearson／Spearman 相關矩陣，以及目前 X/Y 的有效樣本數與相關係數。
 - 圖表可抽樣，但必須另提供未抽樣的完整降頻配對表；大量資料以分頁呈現，並揭露
   timestamp 為時間桶起點、桶內樣本數與完整率。
-- 落後曲線、偏相關、分箱結果與 MI。
-- 既有完整分析的 heatmap、verdict 與信賴區間表。
-- 清楚提示資料範圍、排除規則、共線性與「相關不等於因果」。
+- 不顯示 Tagname 臨界值、參考線、超限點或超限警告。
+- Huber、LOWESS、Lag、Partial、分箱、MI、Verdict、資料品質與多元目標分析先隱藏；
+  批次 P4、分析模組及既有輸出保留。
+- 清楚提示資料範圍、唯一運轉規則 `elec_kw > 0` 與「相關不等於因果」。
 - 大型計算使用快取；篩選條件改變時重新計算。
 
 ## 8. 動態目標多元分析契約
@@ -218,8 +216,8 @@ Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計�
 - 若 `flow, chst, chrt` 被選入模型，畫面必須提醒 `thermal_kw` 的來源公式未知，不能預設它
   與這些欄位之間是獨立量測關係。
 - Tagname 能力／臨界值只供參考顯示，任何模型都不得拿它們篩資料。
-- 批次 P4 輸出預設模型的係數、診斷、穩定性 CSV 及 `TARGET_DRIVER_REPORT.md`；Dashboard
-  的自訂模型按下執行後才計算。
+- 批次 P4 仍輸出預設模型的係數、診斷、穩定性 CSV 及 `TARGET_DRIVER_REPORT.md`；
+  Dashboard 目前不建立多元模型分頁，也不觸發互動式多元計算。
 - 所有結果只描述本批樣本內條件關係，不宣稱預測表現、控制效果或因果。
 
 ## 9. 可稽核性與測試
@@ -239,6 +237,6 @@ Streamlit 必須直接呼叫 `src/analysis/` 的函式，不另寫一套統計�
 3. P4 不讀取任何已取消 P3 產物，也不需要掃描 `raw/` 才能得知機台。
 4. 所有 CSV／圖表使用一致的分析母體與頻率標記。
 5. P4 產生 45 列 verdict、信賴區間、相關性主報告、預設目標模型報告及完整執行 log。
-6. Streamlit 可啟動；配對探索隨篩選更新，目標模型在使用者按下執行後依選項重算。
+6. Streamlit 可啟動且只有 OLS 與相關矩陣兩個分頁；OLS 顯示實際中文 `Y = a × X + b`。
 7. 測試全部通過；跳過項目必須有仍有效的理由。
 8. 文件、設定、程式與實際輸出一致。

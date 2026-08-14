@@ -15,7 +15,7 @@
 - NaN、inf 與型別溢位哨兵不參與統計，其餘量測值原樣保留。
 - 相關性不等於因果；目前不交付預測模型。
 - 動態多元線性模型只作目標驅動的解釋型分析；不宣稱預測能力或因果效果。
-- Tagname 說明中的能力／臨界值只供畫面參考，不參與清洗、篩選或模型選樣。
+- Tagname 說明中的能力／臨界值目前不參與清洗、篩選、標記或 Dashboard 呈現。
 
 ## 安裝
 
@@ -65,7 +65,7 @@ uv run streamlit run dashboard/app.py
 | `outputs/TARGET_DRIVER_REPORT.md` | 預設目標模型的係數、診斷與限制 | 進 Git |
 | `outputs/IMPLEMENTATION_LOG.md` | 開發決策與驗收紀錄 | 進 Git |
 
-## 分析內容
+## 批次分析內容
 
 - Pearson／Spearman 與頻率敏感度
 - Lag correlation
@@ -75,10 +75,18 @@ uv run streamlit run dashboard/app.py
 - 分機台、月份 × 機台、`cwrt` 區間 × 機台
 - 有效樣本數與 stationary block bootstrap 信賴區間
 - 每個變數配對的 verdict
-- 配對探索的分機台 OLS、Huber、LOWESS 曲線與殘差診斷
-- 可動態選目標、解釋變數、控制變數及分組方式的多元 OLS
+- 配對探索後端保留 OLS、Huber、LOWESS 曲線與殘差診斷
+- 目標分析後端保留可指定目標、解釋變數、控制變數及分組方式的多元 OLS
 - 標準化係數、HAC 95% 信賴區間、動態 partial correlation、VIF 與跨機台／月份穩定性
 - Tagname 單位、說明與參考值；參考值不改變任何資料列
+
+## 目前 Dashboard
+
+- 只顯示「OLS 線性回歸」與「相關矩陣」兩個分頁。
+- OLS 為單一 X、單一 Y，依實際 Tagname 名稱顯示 `Y = a × X + b` 原始單位算式。
+- 預設分機台估計；散點可抽樣，但斜率、截距與模型摘要使用全部有效配對。
+- Huber、LOWESS、Lag、Partial、MI、Verdict、資料品質及多元目標分析目前不在介面顯示。
+- 不顯示或標記任何 Tagname 臨界值；運轉資料仍只以 `elec_kw > 0` 篩選。
 
 Dashboard 與批次分析共用 `src/analysis/`，不複製統計公式。
 散點圖為效能可抽樣；「完整降頻資料」區塊採分頁顯示全部有效配對與時間桶品質欄位。

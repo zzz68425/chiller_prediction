@@ -291,8 +291,28 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(summary.loc["B", "n"], 40)
         self.assertAlmostEqual(summary.loc["A", "slope"], 2.0, places=10)
         self.assertAlmostEqual(summary.loc["B", "slope"], -1.0, places=10)
+        self.assertEqual(summary.loc["A", "formula"], "y = 2 × x + 1")
         self.assertEqual(len(result.residuals), len(frame))
         self.assertEqual(set(result.curves["group"]), {"A", "B"})
+
+    def test_ols_formula_uses_tagname_label_and_original_units(self) -> None:
+        index = pd.date_range("2026-01-01", periods=20, freq="15min")
+        power = np.linspace(10, 30, len(index))
+        frame = pd.DataFrame(
+            {
+                MACHINE_COL: "CH4",
+                "elec_kw": power,
+                "thermal_kw": 5 + 3 * power,
+            },
+            index=index,
+        )
+        result = fit_pair_regression(
+            frame, "elec_kw", "thermal_kw", "ols", "per_machine", CFG
+        )
+        self.assertEqual(
+            result.summary.loc[0, "formula"],
+            "冰水主機製冷量 (kW) = 3 × 冰水主機電功率 (kW) + 5 kW",
+        )
 
     def test_huber_is_less_sensitive_to_one_extreme_residual(self) -> None:
         index = pd.date_range("2026-01-01", periods=101, freq="15min")
@@ -406,7 +426,7 @@ class TargetAnalysisTests(unittest.TestCase):
         )
         self.assertEqual(int(result.summaries.loc[0, "n"]), len(frame))
         references = reference_table(CFG, ["thermal_kw"])
-        self.assertEqual(references.loc[0, "mode"], "display_only")
+        self.assertEqual(references.loc[0, "mode"], "inactive")
         self.assertEqual(references.loc[0, "source_item"], "RF_CH4_kW")
         self.assertEqual(references.loc[0, "reference"], "703 kW")
 
