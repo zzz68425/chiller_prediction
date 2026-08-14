@@ -178,7 +178,7 @@ Verdict 是統計結果的摘要，不是因果結論。只有 `robust` 可寫�
 
 ## 9. 測試
 
-舊測試主要驗證 P3 補值、穩態及門檻，已改成 35 項現行測試：
+舊測試主要驗證 P3 補值、穩態及門檻，已改成 36 項現行測試：
 
 - 點位與任意機台名稱自動發現。
 - 必要／選配點位。
@@ -190,9 +190,10 @@ Verdict 是統計結果的摘要，不是因果結論。只有 `robust` 可寫�
 - OLS 分機台斜率、Huber 離群值穩健性與 LOWESS 非線性契約。
 - 動態目標模型的共同完整列、HAC lag 換算、動態 partial 控制欄、分機台係數、
   高 VIF 只警示不刪欄，以及 Tagname 參考值不篩資料。
+- Plot-only threshold 固定值、無設定不補值、X/Y 規則圖層與座標軸邊界。
 - Dashboard 安全 import。
 
-目前結果：**35/35 通過，0 skipped**。
+目前結果：**36/36 通過，0 skipped**。
 
 ## 10. 尚未做與限制
 
@@ -332,3 +333,18 @@ CH5：冰水主機製冷量 (kW) = 2.12548 × 冰水主機電功率 (kW) + 327.2
 - 介面分頁：`OLS 線性回歸`、`相關矩陣`，共 2 個。
 - 有效配對 20,348；Pearson `+0.438`、Spearman `+0.536`。
 - AppTest `0 exceptions`；完整測試 **35/35 通過，0 skipped**。
+
+## 16. Tagname v3 threshold 圖示
+
+- 讀取 `tagname 說明_v3.xlsx` 的 `工作表1!A1:E12`；原 Excel 未修改。
+- 新版固定圖示值：製冷量 703 kW、主機功率 118 kW、CWRT 32°C、CWST 37°C、
+  H_P 9.8、L_P 2.7。Flow、CHRT、CHST、OA_T 與 COP 沒有 threshold，不自行設為 0。
+- H_P 的 `7.8–9.8` 與 L_P 的 `1.7–2.7` 依使用者說明不是固定有效區間，而是浮動上限；
+  現階段只取指定上限 9.8 與 2.7 畫線。
+- OLS 圖若 X 有 threshold，畫紅色垂直虛線；若 Y 有 threshold，畫紅色水平虛線。兩者都
+  顯示中文名稱、數值與來源單位，並透過 tooltip 補充說明。
+- Threshold 圖層會讓圖軸包含該位置，但不延長 OLS 線段；OLS 仍只在實際 X 最小值到
+  最大值間畫 200 點。座標軸在資料與 threshold 合併範圍外另留 5% 邊界，避免標籤貼邊。
+- Threshold 不參與 `analysis_1min.parquet`、降頻、缺值排除、OLS、相關矩陣或資料有效性。
+- 瀏覽器實際驗證 X=118 垂直虛線、Y=703 水平虛線與兩個橫排標籤皆可見，console 0 error；
+  完整測試 **36/36 通過，0 skipped**。

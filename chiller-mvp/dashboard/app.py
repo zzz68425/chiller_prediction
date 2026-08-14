@@ -77,6 +77,42 @@ def _variable_display(cfg: dict, variable: str) -> str:
     return f"{label} ({unit})" if unit and unit != "—" else label
 
 
+def _threshold_annotation(cfg: dict, variable: str) -> dict[str, object] | None:
+    """回傳 plot-only threshold；沒有設定時不自行補 0 或其他值。"""
+    if cfg.get("thresholds", {}).get("mode") != "plot_only":
+        return None
+    item = cfg.get("variables", {}).get("metadata", {}).get(variable, {})
+    threshold = item.get("threshold")
+    if not isinstance(threshold, dict) or "value" not in threshold:
+        return None
+    value = float(threshold["value"])
+    if not np.isfinite(value):
+        return None
+    unit = str(threshold.get("unit", item.get("unit", ""))).strip()
+    kind = str(threshold.get("kind", "threshold"))
+    kind_label = "Threshold 上限" if kind == "upper" else "Threshold"
+    unit_text = f" {unit}" if unit else ""
+    return {
+        "value": value,
+        "label": f"{kind_label}：{item.get('label', variable)} = {value:g}{unit_text}",
+        "kind": kind,
+        "unit": unit,
+    }
+
+
+def _threshold_domain(values: np.ndarray, threshold: dict[str, object] | None):
+    """Threshold 存在時替座標軸保留 5% 邊界；不改回歸曲線資料範圍。"""
+    if threshold is None:
+        return alt.Undefined
+    finite = np.asarray(values, dtype=float)
+    finite = finite[np.isfinite(finite)]
+    combined = np.append(finite, float(threshold["value"]))
+    low, high = float(np.min(combined)), float(np.max(combined))
+    span = high - low
+    padding = span * 0.05 if span > 0 else max(abs(high) * 0.05, 1.0)
+    return [low - padding, high + padding]
+
+
 def _date_range(frame: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp]:
     return frame.index.min().normalize(), frame.index.max().normalize()
 
@@ -120,6 +156,7 @@ def _regression_chart(
     y: str,
     x_label: str,
     y_label: str,
+    cfg: dict,
     maximum: int,
 ) -> tuple[alt.LayerChart, int]:
     points = view[[MACHINE_COL, x, y]].dropna().rename(
@@ -134,13 +171,25 @@ def _regression_chart(
     points["series"] = points[MACHINE_COL].astype(str)
     curves = result.curves.copy()
     curves["series"] = curves["group"].astype(str)
+    x_threshold = _threshold_annotation(cfg, x)
+    y_threshold = _threshold_annotation(cfg, y)
+    x_domain = _threshold_domain(points["x_value"].to_numpy(float), x_threshold)
+    y_domain = _threshold_domain(
+        np.concatenate(
+            [
+                points["y_actual"].to_numpy(float),
+                curves["y_fitted"].to_numpy(float),
+            ]
+        ),
+        y_threshold,
+    )
 
     scatter = (
         alt.Chart(points)
         .mark_circle(size=24, opacity=0.28)
         .encode(
-            x=alt.X("x_value:Q", title=x_label),
-            y=alt.Y("y_actual:Q", title=y_label),
+            x=alt.X("x_value:Q", title=x_label, scale=alt.Scale(domain=x_domain)),
+            y=alt.Y("y_actual:Q", title=y_label, scale=alt.Scale(domain=y_domain)),
             color=alt.Color("series:N", title="資料／曲線"),
             tooltip=[
                 alt.Tooltip("timestamp:T", title="時間"),
@@ -154,8 +203,8 @@ def _regression_chart(
         alt.Chart(curves)
         .mark_line(size=3)
         .encode(
-            x=alt.X("x_value:Q", title=x_label),
-            y=alt.Y("y_fitted:Q", title=y_label),
+            x=alt.X("x_value:Q", title=x_label, scale=alt.Scale(domain=x_domain)),
+            y=alt.Y("y_fitted:Q", title=y_label, scale=alt.Scale(domain=y_domain)),
             color=alt.Color("series:N", title="資料／曲線"),
             tooltip=[
                 alt.Tooltip("group:N", title="模型群組"),
@@ -164,7 +213,76 @@ def _regression_chart(
             ],
         )
     )
-    return (scatter + regression_line).properties(height=500).interactive(), len(points)
+    layers: list[alt.Chart] = [scatter, regression_line]
+    threshold_style = cfg.get("thresholds", {})
+    line_color = str(threshold_style.get("line_color", "#DC2626"))
+    line_dash = [int(value) for value in threshold_style.get("line_dash", [8, 5])]
+
+    if x_threshold is not None:
+        source = pd.DataFrame(
+            {
+                "threshold": [x_threshold["value"]],
+                "threshold_label": [x_threshold["label"]],
+            }
+        )
+        layers.append(
+            alt.Chart(source)
+            .mark_rule(color=line_color, strokeDash=line_dash, strokeWidth=2)
+            .encode(
+                x=alt.X("threshold:Q"),
+                tooltip=[alt.Tooltip("threshold_label:N", title="X threshold")],
+            )
+        )
+        layers.append(
+            alt.Chart(source)
+            .mark_text(
+                color=line_color,
+                align="right",
+                baseline="top",
+                dx=-6,
+                dy=5,
+                fontWeight="bold",
+            )
+            .encode(
+                x=alt.X("threshold:Q"),
+                y=alt.value(14),
+                text="threshold_label:N",
+            )
+        )
+
+    if y_threshold is not None:
+        source = pd.DataFrame(
+            {
+                "threshold": [y_threshold["value"]],
+                "threshold_label": [y_threshold["label"]],
+            }
+        )
+        layers.append(
+            alt.Chart(source)
+            .mark_rule(color=line_color, strokeDash=line_dash, strokeWidth=2)
+            .encode(
+                y=alt.Y("threshold:Q"),
+                tooltip=[alt.Tooltip("threshold_label:N", title="Y threshold")],
+            )
+        )
+        layers.append(
+            alt.Chart(source)
+            .mark_text(
+                color=line_color,
+                align="left",
+                baseline="bottom",
+                dx=8,
+                dy=-5,
+                fontWeight="bold",
+            )
+            .encode(
+                x=alt.value(8),
+                y=alt.Y("threshold:Q"),
+                text="threshold_label:N",
+            )
+        )
+
+    return alt.layer(*layers).properties(height=500).interactive(), len(points)
 
 
 def _residual_charts(
@@ -327,6 +445,7 @@ def main() -> None:
                 y,
                 x_label,
                 y_label,
+                cfg,
                 int(cfg["dashboard"]["scatter_max_points"]),
             )
             st.altair_chart(chart, width="stretch")
@@ -335,6 +454,20 @@ def main() -> None:
                 "模型方向是 Y 對 X；反轉 X/Y 會得到不同模型。"
                 "這些曲線是樣本內描述，不是預測或因果效果。"
             )
+            active_thresholds = [
+                annotation
+                for annotation in (
+                    _threshold_annotation(cfg, x),
+                    _threshold_annotation(cfg, y),
+                )
+                if annotation is not None
+            ]
+            if active_thresholds:
+                st.caption(
+                    "紅色虛線只標示目前固定 threshold："
+                    + "；".join(str(item["label"]) for item in active_thresholds)
+                    + "。不會用來排除資料或改變 OLS。"
+                )
 
         st.markdown("#### 實際 OLS 算式")
         successful_formulas = regression.summary[regression.summary["status"] == "ok"]

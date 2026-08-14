@@ -13,7 +13,7 @@ input:
 
 variables:
   primary: [elec_kw, thermal_kw, flow, chst, chrt, cwst, cwrt, h_p, l_p, oa_t]
-  # 中文說明、單位及參考值依 tagname 說明_v2.xlsx；reference 目前停用、不顯示、不篩資料。
+  # 中文說明、單位及 threshold 依 tagname 說明_v3.xlsx；只畫線，不篩資料。
   metadata:
     elec_kw:
       source_item: kW
@@ -21,12 +21,14 @@ variables:
       unit: kW
       category: 主機電氣／冷媒量測
       reference: 118 kW
+      threshold: {value: 118.0, kind: upper, unit: kW, source_text: 118kW}
     thermal_kw:
       source_item: RF_CH4_kW
       label: 冰水主機製冷量
       unit: kW
       category: 目標／能力量測
       reference: 703 kW
+      threshold: {value: 703.0, kind: upper, unit: kW, source_text: 703kW}
     flow: {source_item: Flow, label: 冰水流量, unit: m³/Hr, category: 冰水側量測}
     chst: {source_item: CHST, label: 冰水出水溫度（蒸發器 → CRAH）, unit: °C, category: 冰水側量測}
     chrt: {source_item: CHRT, label: 冰水回水溫度（CRAH → 蒸發器）, unit: °C, category: 冰水側量測}
@@ -36,26 +38,30 @@ variables:
       unit: °C
       category: 冷卻水側量測
       reference: 37 °C
+      threshold: {value: 37.0, kind: upper, unit: °C, source_text: 37˚C}
     cwrt:
       source_item: CWRT
       label: 冷卻水回水溫度（冷卻水塔 → 冷凝器）
       unit: °C
       category: 冷卻水側量測
       reference: 32 °C
+      threshold: {value: 32.0, kind: upper, unit: °C, source_text: 32˚C}
     h_p:
       source_item: H_P
       label: 冷媒高壓壓力
       unit: kg/m³
       category: 主機電氣／冷媒量測
-      reference: 9.5–12.5 kg/cm²
-      reference_note: 來源文件的單位欄與臨界值單位不一致，未驗證且不得比較或篩選。
+      reference: 7.8–9.8 kg/cm²
+      threshold: {value: 9.8, kind: upper, unit: kg/cm², source_text: 7.8~9.8kg/cm²}
+      reference_note: 來源區間代表浮動上限；依使用者指定暫時固定 9.8。單位欄與 threshold 單位仍不一致，只畫線、不篩資料。
     l_p:
       source_item: L_P
       label: 冷媒低壓壓力
       unit: kg/m³
       category: 主機電氣／冷媒量測
-      reference: 2.5–3.5 kg/cm²
-      reference_note: 來源文件的單位欄與臨界值單位不一致，未驗證且不得比較或篩選。
+      reference: 1.7–2.7 kg/cm²
+      threshold: {value: 2.7, kind: upper, unit: kg/cm², source_text: 1.7~2.7kg/cm²}
+      reference_note: 來源區間代表浮動上限；依使用者指定暫時固定 2.7。單位欄與 threshold 單位仍不一致，只畫線、不篩資料。
     oa_t: {source_item: OA_T, label: 外氣溫度, unit: °C, category: 外部環境}
 
 preparation:
@@ -127,7 +133,12 @@ target_analysis:
   stability_sign_epsilon: 0.05
   # thermal_kw 來源只說明為製冷量，沒有提供公式；以下只用來顯示語意警告。
   possible_thermal_measurements: [flow, chst, chrt]
-  reference_limits_mode: inactive
+  reference_limits_mode: plot_only
+
+thresholds:
+  mode: plot_only
+  line_color: "#DC2626"
+  line_dash: [8, 5]
 
 verdict:
   negligible_abs: 0.3

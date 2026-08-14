@@ -8,6 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -54,6 +55,47 @@ class DashboardTests(unittest.TestCase):
         )
         self.assertTrue(empty.empty)
         self.assertEqual((total_pages, first_row, last_row), (1, 0, 0))
+
+    def test_thresholds_are_plot_only_and_render_as_rule_layers(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        cfg = module.load_config(module.CONFIG_PATH)
+        self.assertEqual(module._threshold_annotation(cfg, "h_p")["value"], 9.8)
+        self.assertEqual(module._threshold_annotation(cfg, "l_p")["value"], 2.7)
+        self.assertIsNone(module._threshold_annotation(cfg, "flow"))
+        domain = module._threshold_domain(
+            np.array([10.0, 30.0]), module._threshold_annotation(cfg, "elec_kw")
+        )
+        self.assertLess(domain[0], 10.0)
+        self.assertGreater(domain[1], 118.0)
+
+        index = pd.date_range("2026-01-01", periods=20, freq="15min")
+        power = np.linspace(10, 30, len(index))
+        frame = pd.DataFrame(
+            {
+                module.MACHINE_COL: "CH4",
+                "elec_kw": power,
+                "thermal_kw": 5 + 3 * power,
+            },
+            index=index,
+        )
+        result = module.fit_pair_regression(
+            frame, "elec_kw", "thermal_kw", "ols", "per_machine", cfg
+        )
+        chart, plotted = module._regression_chart(
+            frame,
+            result,
+            "elec_kw",
+            "thermal_kw",
+            module._variable_display(cfg, "elec_kw"),
+            module._variable_display(cfg, "thermal_kw"),
+            cfg,
+            100,
+        )
+        spec = chart.to_dict()
+        self.assertEqual(plotted, len(frame))
+        self.assertEqual(len(spec["layer"]), 6)
+        self.assertIn("118", str(spec))
+        self.assertIn("703", str(spec))
 
 
 if __name__ == "__main__":

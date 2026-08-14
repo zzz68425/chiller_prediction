@@ -15,7 +15,7 @@
 - NaN、inf 與型別溢位哨兵不參與統計，其餘量測值原樣保留。
 - 相關性不等於因果；目前不交付預測模型。
 - 動態多元線性模型只作目標驅動的解釋型分析；不宣稱預測能力或因果效果。
-- Tagname 說明中的能力／臨界值目前不參與清洗、篩選、標記或 Dashboard 呈現。
+- Tagname v3 threshold 只在 OLS 圖以紅色虛線標示，不參與清洗、篩選或模型估計。
 
 ## 安裝
 
@@ -86,7 +86,8 @@ uv run streamlit run dashboard/app.py
 - OLS 為單一 X、單一 Y，依實際 Tagname 名稱顯示 `Y = a × X + b` 原始單位算式。
 - 預設分機台估計；散點可抽樣，但斜率、截距與模型摘要使用全部有效配對。
 - Huber、LOWESS、Lag、Partial、MI、Verdict、資料品質及多元目標分析目前不在介面顯示。
-- 不顯示或標記任何 Tagname 臨界值；運轉資料仍只以 `elec_kw > 0` 篩選。
+- 有設定 threshold 的 X 會畫垂直虛線，Y 會畫水平虛線；運轉資料仍只以
+  `elec_kw > 0` 篩選。
 
 Dashboard 與批次分析共用 `src/analysis/`，不複製統計公式。
 散點圖為效能可抽樣；「完整降頻資料」區塊採分頁顯示全部有效配對與時間桶品質欄位。

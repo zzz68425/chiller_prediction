@@ -426,7 +426,7 @@ class TargetAnalysisTests(unittest.TestCase):
         )
         self.assertEqual(int(result.summaries.loc[0, "n"]), len(frame))
         references = reference_table(CFG, ["thermal_kw"])
-        self.assertEqual(references.loc[0, "mode"], "inactive")
+        self.assertEqual(references.loc[0, "mode"], "plot_only")
         self.assertEqual(references.loc[0, "source_item"], "RF_CH4_kW")
         self.assertEqual(references.loc[0, "reference"], "703 kW")
 
