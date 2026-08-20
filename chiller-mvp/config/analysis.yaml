@@ -327,6 +327,21 @@ robustness:
     h_p: [refrigerant_pressure_delta, refrigerant_compression_ratio]
     l_p: [refrigerant_pressure_delta, refrigerant_compression_ratio]
     refrigerant_lift: [refrigerant_pressure_delta, refrigerant_compression_ratio]
+  # 每個分析目標的可用性。definition_confirmed 為 false 時仍可看係數與趨勢，
+  # 但不提供參數建議：CURRENT_WORK_AND_ISSUES 問題 A 指出 BMS COP 公式未確認，
+  # 在確認前 predicted_cop 只能當候選診斷指標，不能作為調整依據。
+  targets:
+    elec_kw:
+      definition_confirmed: true
+      # 建議卡可由「負載控制 ÷ 目標」換算 COP；只有目標是功率時成立。
+      cop_conversion: true
+    cop:
+      definition_confirmed: false
+      cop_conversion: false
+      unconfirmed_reason: BMS COP 來源公式未確認，暫不提供參數建議
+  # 只用來統計並提示資料品質，不刪除任何資料列。
+  target_quality:
+    cop: {minimum_exclusive: 0.0, maximum: 30.0}
   spec_curve:
     max_controls: 3
     frequencies: [1h, 6h]

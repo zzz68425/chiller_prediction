@@ -21,6 +21,7 @@ from src.analysis.robustness import (
     fit_trend_block,
     relative_variation,
     run_spec_curve,
+    target_quality,
     theory_direction,
 )
 from src.preprocess.common import PROJECT_ROOT, load_config
@@ -266,6 +267,106 @@ class DashboardBlocksTests(unittest.TestCase):
             fit_dashboard_blocks(
                 _synthetic(days=40), "elec_kw", ["cwrt"], "1h", "CH9", CFG
             )
+
+
+class TargetQualityTests(unittest.TestCase):
+    def test_invalid_values_are_counted_but_never_removed(self) -> None:
+        frame = _synthetic(days=40)
+        frame["cop"] = frame["thermal_kw"] / frame["elec_kw"]
+        frame.iloc[:5, frame.columns.get_loc("cop")] = 0.0
+        frame.iloc[5:7, frame.columns.get_loc("cop")] = -12.0
+        frame.iloc[7:9, frame.columns.get_loc("cop")] = 900.0
+        report = target_quality(frame, "cop", CFG)
+        self.assertEqual(report["n_invalid"], 9)
+        self.assertEqual(report["n_rows"], len(frame))
+        self.assertAlmostEqual(report["invalid_share"], 9 / len(frame), places=8)
+        # 原始資料不得被更動。
+        self.assertEqual(len(frame), 40 * 24 * 60)
+
+    def test_target_without_limits_reports_nothing_invalid(self) -> None:
+        report = target_quality(_synthetic(days=20), "elec_kw", CFG)
+        self.assertEqual(report["n_invalid"], 0)
+        self.assertEqual(report["invalid_share"], 0.0)
+
+
+class UnconfirmedTargetTests(unittest.TestCase):
+    """BMS COP 公式未確認前不得提供參數建議（問題 A）。"""
+
+    def setUp(self) -> None:
+        self.frame = _synthetic(days=120)
+        self.frame["cop"] = self.frame["thermal_kw"] / self.frame["elec_kw"]
+        self.view = self.frame.resample("1h").mean(numeric_only=True).dropna()
+
+    def _blocks(self, target: str):
+        coefficients = fit_coefficient_block(
+            self.view, target, ["cwrt", "chst", "flow"], "1h", "CH4", CFG
+        )
+        trend = fit_trend_block(self.view, target, ["cwrt", "chst", "flow"], "1h", CFG)
+        spec = run_spec_curve(self.frame, target, CFG)
+        return build_suggestions(self.view, target, coefficients, spec, trend, CFG)
+
+    def test_unconfirmed_target_blocks_every_card(self) -> None:
+        block, _, _ = self._blocks("cop")
+        self.assertFalse(block.cards["available"].any())
+        for reason in block.cards["reason"]:
+            self.assertIn("未確認", str(reason))
+
+    def test_cop_conversion_is_omitted_when_the_target_is_cop(self) -> None:
+        block, _, _ = self._blocks("cop")
+        for column in ("cop_before", "cop_low", "cop_high"):
+            self.assertTrue(block.cards[column].isna().all(), column)
+
+    def test_power_target_keeps_the_cop_conversion(self) -> None:
+        block, _, _ = self._blocks("elec_kw")
+        available = block.cards[block.cards["available"]]
+        self.assertGreater(len(available), 0)
+        self.assertTrue(np.isfinite(available["cop_before"]).all())
+
+
+class EffectIntervalTests(unittest.TestCase):
+    """效益區間必須含建模選擇造成的變異，不能只用單一規格的信賴區間。"""
+
+    def setUp(self) -> None:
+        self.frame = _synthetic(days=120)
+        self.view = self.frame.resample("1h").mean(numeric_only=True).dropna()
+        self.coefficients = fit_coefficient_block(
+            self.view, "elec_kw", ["cwrt", "chst", "flow"], "1h", "CH4", CFG
+        )
+        self.trend = fit_trend_block(
+            self.view, "elec_kw", ["cwrt", "chst", "flow"], "1h", CFG
+        )
+        self.spec = run_spec_curve(self.frame, "elec_kw", CFG)
+
+    def test_spec_curve_reports_raw_unit_percentiles(self) -> None:
+        row = self.spec.set_index("variable").loc["cwrt"]
+        for column in ("median_raw", "p5_raw", "p95_raw"):
+            self.assertTrue(np.isfinite(float(row[column])), column)
+        self.assertLessEqual(float(row["p5_raw"]), float(row["median_raw"]))
+        self.assertLessEqual(float(row["median_raw"]), float(row["p95_raw"]))
+
+    def test_interval_covers_both_the_hac_range_and_the_spec_range(self) -> None:
+        block, _, _ = build_suggestions(
+            self.view, "elec_kw", self.coefficients, self.spec, self.trend, CFG
+        )
+        card = block.cards.set_index("variable").loc["cwrt"]
+        self.assertTrue(bool(card["available"]))
+        step = float(card["step"])
+        base = self.coefficients.target_mean
+        low = float(card["power_low_pct"]) / 100.0 * base
+        high = float(card["power_high_pct"]) / 100.0 * base
+        span = (min(low, high), max(low, high))
+
+        coefficient = self.coefficients.table.set_index("variable").loc["cwrt"]
+        spec_row = self.spec.set_index("variable").loc["cwrt"]
+        for value in (
+            float(coefficient["ci_low"]),
+            float(coefficient["ci_high"]),
+            float(spec_row["p5_raw"]),
+            float(spec_row["p95_raw"]),
+        ):
+            delta = value * step
+            self.assertGreaterEqual(delta, span[0] - 1e-9)
+            self.assertLessEqual(delta, span[1] + 1e-9)
 
 
 if __name__ == "__main__":

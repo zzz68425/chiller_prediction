@@ -66,6 +66,7 @@ class RobustnessAudit:
     rolling: pd.DataFrame
     variation: pd.DataFrame
     theory: pd.DataFrame
+    target_quality: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -243,6 +244,7 @@ def run_spec_curve(
             for combo in itertools.combinations(controls, size)
         ]
         samples: list[float] = []
+        raw_samples: list[float] = []
         significant: list[bool] = []
         for (machine, frequency), view in views.items():
             if len(view) < minimum or view[focal].std(ddof=0) <= 0:
@@ -262,6 +264,9 @@ def run_spec_curve(
                     beta = params[focal] * scale
                     low, high = bounds[focal]
                     samples.append(beta)
+                    # 原始單位一併保留：建議卡的效益區間必須含建模選擇造成的變異，
+                    # 只用單一規格的信賴區間會低估不確定性。
+                    raw_samples.append(params[focal])
                     significant.append(bool(np.sign(low) == np.sign(high)))
         if not samples:
             rows.append(
@@ -273,10 +278,14 @@ def run_spec_curve(
                     "median_beta": np.nan,
                     "p5_beta": np.nan,
                     "p95_beta": np.nan,
+                    "median_raw": np.nan,
+                    "p5_raw": np.nan,
+                    "p95_raw": np.nan,
                 }
             )
             continue
         values = np.asarray(samples, dtype=float)
+        raw_values = np.asarray(raw_samples, dtype=float)
         flags = np.asarray(significant, dtype=bool)
         median = float(np.median(values))
         same = np.sign(values) == np.sign(median)
@@ -289,9 +298,36 @@ def run_spec_curve(
                 "median_beta": median,
                 "p5_beta": float(np.percentile(values, 5)),
                 "p95_beta": float(np.percentile(values, 95)),
+                "median_raw": float(np.median(raw_values)),
+                "p5_raw": float(np.percentile(raw_values, 5)),
+                "p95_raw": float(np.percentile(raw_values, 95)),
             }
         )
     return pd.DataFrame(rows)
+
+
+def target_quality(frame: pd.DataFrame, target: str, cfg: dict) -> dict[str, object]:
+    """統計目標欄的可疑值；只回報，不刪除任何資料列。"""
+    limits = _settings(cfg).get("target_quality", {}).get(target)
+    values = frame[target].replace([np.inf, -np.inf], np.nan).dropna()
+    report: dict[str, object] = {
+        "target": target,
+        "n_rows": int(len(values)),
+        "n_invalid": 0,
+        "invalid_share": 0.0,
+        "minimum": float(values.min()) if len(values) else np.nan,
+        "maximum": float(values.max()) if len(values) else np.nan,
+    }
+    if not limits or values.empty:
+        return report
+    invalid = pd.Series(False, index=values.index)
+    if "minimum_exclusive" in limits:
+        invalid |= values <= float(limits["minimum_exclusive"])
+    if "maximum" in limits:
+        invalid |= values > float(limits["maximum"])
+    report["n_invalid"] = int(invalid.sum())
+    report["invalid_share"] = float(invalid.mean())
+    return report
 
 
 def fit_coefficient_block(
@@ -476,6 +512,12 @@ def build_suggestions(
     settings = _settings(cfg)
     limits = settings["thresholds"]
     minimum_variation = float(limits["minimum_relative_variation"])
+    target_rules = dict(settings.get("targets", {}).get(target, {}))
+    target_confirmed = bool(target_rules.get("definition_confirmed", True))
+    cop_conversion = bool(target_rules.get("cop_conversion", False))
+    unconfirmed_reason = str(
+        target_rules.get("unconfirmed_reason", "目標定義未確認，暫不提供建議")
+    )
     spec_index = spec_curve.set_index("variable") if not spec_curve.empty else pd.DataFrame()
     trend_index = (
         trend.summary.set_index("variable") if not trend.summary.empty else pd.DataFrame()
@@ -535,6 +577,10 @@ def build_suggestions(
             "cop_high": np.nan,
         }
 
+        if not target_confirmed:
+            card["reason"] = unconfirmed_reason
+            cards.append(card)
+            continue
         if not np.isfinite(variation) or variation < minimum_variation:
             card["reason"] = "資料期間未曾調整過，無法評估效益"
             cards.append(card)
@@ -549,14 +595,19 @@ def build_suggestions(
             cards.append(card)
             continue
 
-        raw = float(coefficient_index.loc[variable, "raw_coefficient"])
-        low_raw, high_raw = sorted(
-            (
-                float(coefficient_index.loc[variable, "ci_low"]),
-                float(coefficient_index.loc[variable, "ci_high"]),
-            )
-        )
-        deltas = sorted((low_raw * step, raw * step, high_raw * step))
+        # 效益區間取「單一規格的 HAC 信賴區間」與「規格曲線 P5–P95」的聯集。
+        # 只用前者會低估不確定性：抽樣變異通常遠小於建模選擇造成的變異。
+        endpoints = [
+            float(coefficient_index.loc[variable, "ci_low"]),
+            float(coefficient_index.loc[variable, "ci_high"]),
+            float(coefficient_index.loc[variable, "raw_coefficient"]),
+        ]
+        if variable in spec_index.index:
+            for column in ("p5_raw", "p95_raw"):
+                value = float(spec_index.loc[variable, column])
+                if np.isfinite(value):
+                    endpoints.append(value)
+        deltas = sorted(value * step for value in endpoints)
         low_delta, high_delta = deltas[0], deltas[-1]
         card.update(
             {
@@ -564,12 +615,18 @@ def build_suggestions(
                 "available": True,
                 "power_low_pct": low_delta / base_target * 100.0,
                 "power_high_pct": high_delta / base_target * 100.0,
-                "cop_before": base_load / base_target,
-                "cop_low": base_load / (base_target + high_delta),
-                "cop_high": base_load / (base_target + low_delta),
                 "reason": "",
             }
         )
+        # COP 換算只有在目標是功率時成立；目標本身是 COP 時，效益百分比就是 COP 變化。
+        if cop_conversion:
+            card.update(
+                {
+                    "cop_before": base_load / base_target,
+                    "cop_low": base_load / (base_target + high_delta),
+                    "cop_high": base_load / (base_target + low_delta),
+                }
+            )
         cards.append(card)
 
     return (
@@ -609,6 +666,25 @@ def fit_dashboard_blocks(
     warnings: list[str] = [
         "係數為控制其他已選變數後的條件關聯，不等於因果效果。",
     ]
+    # 目標欄的可疑值只統計與提示，不刪除；降頻平均會稀釋極端值，因此在
+    # 降頻前的原始資料上檢查。
+    quality = target_quality(subset, target, cfg)
+    if int(quality["n_invalid"]) > 0:
+        warnings.append(
+            f"{_label(cfg, target)} 有 {int(quality['n_invalid']):,} 筆原始值超出合理範圍"
+            f"（{float(quality['invalid_share']) * 100:.2f}%，最小 {float(quality['minimum']):.1f}、"
+            f"最大 {float(quality['maximum']):.1f}）；資料照原樣保留，未刪除。"
+        )
+    target_rules = settings.get("targets", {}).get(target, {})
+    if not bool(target_rules.get("definition_confirmed", True)):
+        warnings.append(
+            str(
+                target_rules.get(
+                    "unconfirmed_reason", "目標定義未確認，暫不提供建議"
+                )
+            )
+        )
+
     coefficients = fit_coefficient_block(
         view, target, predictors, frequency, machine, cfg
     )
@@ -635,6 +711,7 @@ def fit_dashboard_blocks(
             rolling=rolling_table,
             variation=variation,
             theory=theory,
+            target_quality=quality,
         ),
         warnings=tuple(dict.fromkeys(warnings)),
     )

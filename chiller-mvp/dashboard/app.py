@@ -1405,11 +1405,16 @@ def _render_suggestion_card(row: dict, target_label: str) -> None:
             return
         low, high = float(row["power_low_pct"]), float(row["power_high_pct"])
         st.markdown(f"### {min(low, high):+.1f}% ~ {max(low, high):+.1f}%")
-        st.caption(
-            f"{target_label}變化幅度｜COP {float(row['cop_before']):.2f} → "
-            f"{min(float(row['cop_low']), float(row['cop_high'])):.2f} ~ "
-            f"{max(float(row['cop_low']), float(row['cop_high'])):.2f}"
-        )
+        before = float(row["cop_before"])
+        cop_low, cop_high = float(row["cop_low"]), float(row["cop_high"])
+        # 目標本身是 COP 時沒有換算可言，後端會留缺值，這裡就不顯示那一行。
+        if np.isfinite(before) and np.isfinite(cop_low) and np.isfinite(cop_high):
+            st.caption(
+                f"{target_label}變化幅度｜COP {before:.2f} → "
+                f"{min(cop_low, cop_high):.2f} ~ {max(cop_low, cop_high):.2f}"
+            )
+        else:
+            st.caption(f"{target_label}變化幅度")
 
 
 def main() -> None:
