@@ -32,6 +32,8 @@ contourpy==1.3.3
     # via matplotlib
 cycler==0.12.1
     # via matplotlib
+duckdb==1.5.5
+    # via chiller-mvp
 fonttools==4.63.0
     # via matplotlib
 gitdb==4.0.12
@@ -84,6 +86,9 @@ numpy==2.5.1
     #   seaborn
     #   statsmodels
     #   streamlit
+    #   xgboost
+nvidia-nccl-cu13==2.31.2 ; sys_platform == 'linux'
+    # via xgboost
 packaging==26.2
     # via
     #   altair
@@ -142,6 +147,7 @@ scipy==1.18.0
     #   chiller-mvp
     #   scikit-learn
     #   statsmodels
+    #   xgboost
 seaborn==0.13.2
     # via chiller-mvp
 six==1.17.0
@@ -179,3 +185,5 @@ watchdog==6.0.0 ; sys_platform != 'darwin'
     # via streamlit
 websockets==17.0.1
     # via streamlit
+xgboost==3.4.1
+    # via chiller-mvp

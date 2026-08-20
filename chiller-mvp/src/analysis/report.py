@@ -85,6 +85,35 @@ def generate_correlation_report(
         ]
         for row in collinearity.table.itertuples(index=False)
     ]
+    has_requested_derived = {
+        "chw_delta_t",
+        "cw_delta_t",
+        "load_ratio",
+        "refrigerant_compression_ratio",
+        "refrigerant_pressure_delta",
+        "refrigerant_lift",
+    }.issubset(analysis.columns)
+    derived_contract = (
+        [
+            "- 同機台、同分鐘衍生：`chw_delta_t = chrt - chst`、",
+            "  `cw_delta_t = cwst - cwrt`、`load_ratio = elec_kw / 118`（1.0 = 100%）。",
+            "- 冷媒衍生：`refrigerant_compression_ratio = h_p / l_p`、",
+            "  `refrigerant_pressure_delta = h_p - l_p`、",
+            "  `refrigerant_lift = cond_sat_t - evap_sat_t`；來源無效時不補值。",
+        ]
+        if has_requested_derived
+        else []
+    )
+    derived_collinearity = (
+        [
+            "本資料包含多組精確恆等式：功率／負載率，以及原始兩欄／差值三元組。把同組的",
+            "全部成員放入設計矩陣時必然 rank deficient／VIF 無限大；這不代表資料毀損，",
+            "未來多元迴歸須依問題選擇原始量測或衍生量，不能把同一資訊重複放入模型。",
+            "",
+        ]
+        if has_requested_derived
+        else []
+    )
 
     lines = [
         "# 冰水主機 value 相關性分析報告",
@@ -100,6 +129,7 @@ def generate_correlation_report(
         "- 運轉判定只有 `elec_kw > 0`；停機列整台排除。",
         "- 未內插，未套用溫度、壓力、COP、流量或穩態門檻。",
         "- NaN／inf／型別溢位以缺值處理，各配對採 pairwise dropna。",
+        *derived_contract,
         "",
         "## 2. 方法",
         "",
@@ -113,7 +143,7 @@ def generate_correlation_report(
         "",
         "## 4. Verdict 摘要",
         "",
-        f"45 個配對的分類數量：`{counts}`。只有 `robust` 可直接描述穩健正／反相關。",
+        f"{len(verdicts)} 個配對的分類數量：`{counts}`。只有 `robust` 可直接描述穩健正／反相關。",
         "",
         _table(["穩健配對", "方向", "Spearman", "95% CI", "Partial"], robust_rows),
         "",
@@ -131,6 +161,7 @@ def generate_correlation_report(
         "高 VIF 代表同一批解釋變數可互相預測，若未來加入多元線性回歸，係數可能變號、",
         "信賴區間膨脹或對樣本期間敏感；不能把高 VIF 直接當成刪除某個物理量的理由。",
         "",
+        *derived_collinearity,
         "## 6. 資料限制",
         "",
         "- 缺少 HPC 排程、冷卻水塔頻率、濕球溫度及完整系統輔機功率。",

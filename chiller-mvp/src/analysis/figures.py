@@ -127,8 +127,13 @@ def bootstrap_intervals(table: pd.DataFrame, out_dir: Path, name: str,
     low = chosen["spearman_ci_low"].to_numpy(float)
     high = chosen["spearman_ci_high"].to_numpy(float)
     fig, ax = plt.subplots(figsize=(8.5, max(4.8, len(chosen) * 0.34)))
-    ax.errorbar(center, y, xerr=[center - low, high - center], fmt="o",
-                color=PALETTE["blue"], ecolor="0.4", capsize=2.5)
+    # Percentile bootstrap CI 不保證包含原始點估計；完全相關時也可能因浮點誤差讓
+    # center 落在端點外極小量。直接畫 [low, high] 線段可保存真實端點，且不會把
+    # 負的 xerr 傳給 Matplotlib。
+    ax.hlines(y, low, high, color="0.4", linewidth=1.2)
+    ax.scatter(center, y, color=PALETTE["blue"], s=24, zorder=3)
+    ax.scatter(low, y, color="0.4", marker="|", s=35, zorder=2)
+    ax.scatter(high, y, color="0.4", marker="|", s=35, zorder=2)
     ax.axvline(0, color="0.4", lw=0.9)
     ax.set_yticks(y)
     ax.set_yticklabels(labels, fontsize=8)

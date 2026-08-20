@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -11,6 +13,7 @@ import pandas as pd
 from src.analysis.basic import corr_matrices, pair_table
 from src.analysis.collinear import collinearity_diagnostics
 from src.analysis.explore import pair_metrics
+from src.analysis.figures import bootstrap_intervals
 from src.analysis.lag import combine_optimal, scan_lags, scan_populations, segment_ids
 from src.analysis.nonlinear import mutual_information_table
 from src.analysis.partial import cross_validate, partial_table
@@ -34,6 +37,7 @@ from src.preprocess.common import InvariantError, Report, load_config
 
 CFG = load_config("config/analysis.yaml")
 VARIABLES = list(CFG["variables"]["primary"])
+DERIVED_VARIABLES = set(CFG["preparation"]["derived_features"])
 
 
 def aligned_frame(periods: int = 12) -> pd.DataFrame:
@@ -49,6 +53,9 @@ def aligned_frame(periods: int = 12) -> pd.DataFrame:
         "cwrt": 25.0,
         "h_p": 10.0,
         "l_p": 4.0,
+        "cop": 6.0,
+        "cond_sat_t": 30.0,
+        "evap_sat_t": 8.0,
     }
     for machine, active_first in (("UNIT_A", True), ("UNIT_B", False)):
         running = np.r_[
@@ -56,8 +63,13 @@ def aligned_frame(periods: int = 12) -> pd.DataFrame:
             np.full(periods - split, 0.0 if active_first else 2.0),
         ]
         frame[f"{machine}.elec_kw"] = running
-        for variable in (v for v in VARIABLES if v not in {"elec_kw", "oa_t"}):
-            frame[f"{machine}.{variable}"] = bases[variable] + np.arange(periods) / 100
+        for variable in (
+            v
+            for v in VARIABLES
+            if v not in {"elec_kw", "oa_t", *DERIVED_VARIABLES}
+        ):
+            rate = 1 / 50 if variable == "cond_sat_t" else 1 / 200 if variable == "evap_sat_t" else 1 / 100
+            frame[f"{machine}.{variable}"] = bases[variable] + np.arange(periods) * rate
     frame["oa_t"] = 25 + np.arange(periods) / 20
     return frame
 
@@ -94,6 +106,75 @@ class PreparationTests(unittest.TestCase):
         result = build_analysis_frame(raw, VARIABLES, CFG, Report())
         self.assertIn(timestamp, result.analysis.index)
         self.assertEqual(result.consistency["cw_dt"]["violated"], 1)
+
+    def test_refrigerant_lift_is_same_minute_difference(self) -> None:
+        raw = aligned_frame()
+        timestamp = raw.index[2]
+        raw.loc[timestamp, "UNIT_A.cond_sat_t"] = 35.0
+        raw.loc[timestamp, "UNIT_A.evap_sat_t"] = 7.0
+        result = build_analysis_frame(raw, VARIABLES, CFG, Report())
+        self.assertEqual(result.analysis.loc[timestamp, "refrigerant_lift"], 28.0)
+
+    def test_requested_derived_features_use_same_minute_values(self) -> None:
+        raw = aligned_frame()
+        timestamp = raw.index[2]
+        values = {
+            "UNIT_A.elec_kw": 59.0,
+            "UNIT_A.chrt": 12.0,
+            "UNIT_A.chst": 6.0,
+            "UNIT_A.cwst": 30.0,
+            "UNIT_A.cwrt": 25.0,
+            "UNIT_A.h_p": 9.0,
+            "UNIT_A.l_p": 3.0,
+            "UNIT_A.cond_sat_t": 35.0,
+            "UNIT_A.evap_sat_t": 7.0,
+        }
+        for column, value in values.items():
+            raw.loc[timestamp, column] = value
+        row = build_analysis_frame(raw, VARIABLES, CFG, Report()).analysis.loc[timestamp]
+        self.assertEqual(row["chw_delta_t"], 6.0)
+        self.assertEqual(row["cw_delta_t"], 5.0)
+        self.assertEqual(row["load_ratio"], 0.5)
+        self.assertEqual(row["refrigerant_compression_ratio"], 3.0)
+        self.assertEqual(row["refrigerant_pressure_delta"], 6.0)
+        self.assertEqual(row["refrigerant_lift"], 28.0)
+
+    def test_zero_low_pressure_only_invalidates_compression_ratio(self) -> None:
+        raw = aligned_frame()
+        timestamp = raw.index[2]
+        raw.loc[timestamp, "UNIT_A.h_p"] = 9.0
+        raw.loc[timestamp, "UNIT_A.l_p"] = 0.0
+        row = build_analysis_frame(raw, VARIABLES, CFG, Report()).analysis.loc[timestamp]
+        self.assertTrue(np.isnan(row["refrigerant_compression_ratio"]))
+        self.assertEqual(row["refrigerant_pressure_delta"], 9.0)
+
+    def test_refrigerant_lift_missing_is_not_imputed(self) -> None:
+        raw = aligned_frame()
+        timestamp = raw.index[2]
+        raw.loc[timestamp, "UNIT_A.evap_sat_t"] = np.nan
+        result = build_analysis_frame(raw, VARIABLES, CFG, Report())
+        self.assertTrue(np.isnan(result.analysis.loc[timestamp, "refrigerant_lift"]))
+
+    def test_refrigerant_lift_rejects_invalid_source_before_subtraction(self) -> None:
+        raw = aligned_frame()
+        timestamp = raw.index[2]
+        raw.loc[timestamp, "UNIT_A.cond_sat_t"] = 1e15
+        raw.loc[timestamp, "UNIT_A.evap_sat_t"] = 1e15
+        result = build_analysis_frame(raw, VARIABLES, CFG, Report())
+        self.assertTrue(np.isnan(result.analysis.loc[timestamp, "cond_sat_t"]))
+        self.assertTrue(np.isnan(result.analysis.loc[timestamp, "evap_sat_t"]))
+        self.assertTrue(np.isnan(result.analysis.loc[timestamp, "refrigerant_lift"]))
+
+    def test_refrigerant_temperature_violation_is_only_recorded(self) -> None:
+        raw = aligned_frame()
+        timestamp = raw.index[2]
+        raw.loc[timestamp, "UNIT_A.cond_sat_t"] = 5.0
+        raw.loc[timestamp, "UNIT_A.evap_sat_t"] = 7.0
+        result = build_analysis_frame(raw, VARIABLES, CFG, Report())
+        self.assertIn(timestamp, result.analysis.index)
+        self.assertEqual(
+            result.consistency["refrigerant_temperature_lift"]["violated"], 1
+        )
 
     def test_simultaneous_running_aborts(self) -> None:
         raw = aligned_frame()
@@ -192,9 +273,11 @@ class MethodTests(unittest.TestCase):
         )
         partial = cross_validate(self.primary, partial, "cwrt", CFG)
         mutual_information = mutual_information_table(self.primary, VARIABLES, CFG)
-        self.assertEqual(len(pairs), 45)
-        self.assertEqual(len(partial), 45)
-        self.assertEqual(len(mutual_information), 45)
+        expected_pairs = len(VARIABLES) * (len(VARIABLES) - 1) // 2
+        self.assertEqual(expected_pairs, 171)
+        self.assertEqual(len(pairs), expected_pairs)
+        self.assertEqual(len(partial), expected_pairs)
+        self.assertEqual(len(mutual_information), expected_pairs)
 
     def test_interactive_metrics_include_dynamic_binned_crosscheck(self) -> None:
         cfg = deepcopy(CFG)
@@ -226,6 +309,22 @@ class MethodTests(unittest.TestCase):
         self.assertEqual(len(effective), 3)
         self.assertEqual(len(uncertainty), 3)
         self.assertIn("spearman_ci_low", uncertainty.columns)
+
+    def test_bootstrap_figure_allows_point_estimate_outside_percentile_ci(self) -> None:
+        table = pd.DataFrame(
+            [
+                {
+                    "var_x": "elec_kw",
+                    "var_y": "load_ratio",
+                    "spearman_r": 1.0,
+                    "spearman_ci_low": 0.999999999999,
+                    "spearman_ci_high": 0.9999999999999,
+                }
+            ]
+        )
+        with TemporaryDirectory() as temporary:
+            output = bootstrap_intervals(table, Path(temporary), "bootstrap.png")
+            self.assertTrue(output.is_file())
 
     def test_verdict_can_identify_robust_pair(self) -> None:
         keys = {"var_x": "x", "var_y": "y"}

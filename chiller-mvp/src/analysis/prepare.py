@@ -92,6 +92,56 @@ def _validate_aligned_input(raw: pd.DataFrame) -> None:
         raise InvariantError("對齊資料 timestamp 必須單調遞增且唯一")
 
 
+def add_derived_features(raw: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """依設定建立白名單衍生欄位，不執行任意字串公式。"""
+    rules = cfg["preparation"].get("derived_features", {})
+    if not rules:
+        return raw
+
+    machines = discover_machines_from_columns(raw.columns)
+    derived = raw.copy()
+    sentinel = float(cfg["preparation"]["sentinel_abs_limit"])
+    for variable, rule in rules.items():
+        operation = str(rule.get("operation", ""))
+        if operation not in {"subtract", "divide", "divide_constant"}:
+            raise InvariantError(
+                f"衍生欄位 {variable} 使用未支援的運算：{operation!r}"
+            )
+        left = str(rule["left"])
+        right = str(rule["right"]) if operation != "divide_constant" else None
+        constant = (
+            float(rule["constant"]) if operation == "divide_constant" else None
+        )
+        if constant is not None and (not np.isfinite(constant) or constant == 0):
+            raise InvariantError(f"衍生欄位 {variable} 的固定分母必須是非零有限數值")
+        for machine in machines:
+            left_source = _source_column(derived, machine, left)
+            right_source = (
+                _source_column(derived, machine, right) if right is not None else None
+            )
+            if left_source is None or (right is not None and right_source is None):
+                raise InvariantError(
+                    f"衍生欄位 {machine}.{variable} 缺少來源：{left}"
+                    + (f"、{right}" if right is not None else "")
+                )
+            left_values = pd.to_numeric(derived[left_source], errors="coerce")
+            valid_sources = structural_valid(left_values, sentinel)
+            if operation == "divide_constant":
+                assert constant is not None
+                values = left_values / constant
+            else:
+                assert right_source is not None
+                right_values = pd.to_numeric(derived[right_source], errors="coerce")
+                valid_sources &= structural_valid(right_values, sentinel)
+                if operation == "subtract":
+                    values = left_values - right_values
+                else:
+                    valid_sources &= right_values.ne(0)
+                    values = left_values / right_values.where(right_values.ne(0))
+            derived[f"{machine}.{variable}"] = values.where(valid_sources)
+    return derived
+
+
 def build_analysis_frame(
     raw: pd.DataFrame,
     variables: list[str],
@@ -100,6 +150,7 @@ def build_analysis_frame(
 ) -> PreparedAnalysis:
     """由寬表建立 ``machine + variables`` 的運轉資料。"""
     _validate_aligned_input(raw)
+    raw = add_derived_features(raw, cfg)
     machines = discover_machines_from_columns(raw.columns)
     sentinel = float(cfg["preparation"]["sentinel_abs_limit"])
 

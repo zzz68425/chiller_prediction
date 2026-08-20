@@ -29,7 +29,15 @@ CONFIG_PATH = PROJECT_ROOT / "config" / "analysis.yaml"
 def _run() -> None:
     cfg = load_config(CONFIG_PATH)
     rep = Report()
-    variables = list(cfg["variables"]["primary"])
+    primary_variables = list(cfg["variables"]["primary"])
+    stored_variables = list(
+        dict.fromkeys(
+            [
+                *primary_variables,
+                *cfg["variables"].get("timeseries_extra", []),
+            ]
+        )
+    )
     data_dir = resolve(cfg, "data_dir")
     source = data_dir / cfg["input"]["aligned_file"]
     target = data_dir / cfg["input"]["analysis_file"]
@@ -40,8 +48,8 @@ def _run() -> None:
     print(f"   shape: {raw.shape[0]:,} x {raw.shape[1]}")
     print(f"   time : {raw.index.min()} .. {raw.index.max()}")
 
-    prepared = build_analysis_frame(raw, variables, cfg, rep)
-    validate_analysis_frame(prepared.analysis, variables, cfg)
+    prepared = build_analysis_frame(raw, stored_variables, cfg, rep)
+    validate_analysis_frame(prepared.analysis, stored_variables, cfg)
 
     print("\n2) filtering funnel")
     print("   running rule: finite elec_kw > 0")
@@ -64,7 +72,7 @@ def _run() -> None:
     primary = downsample(
         prepared.analysis,
         primary_frequency,
-        variables,
+        primary_variables,
         prepared.machines,
         cfg,
     )
@@ -96,7 +104,14 @@ def _run() -> None:
             "running_rule": "elec_kw > 0",
             "imputation": False,
             "physical_range_thresholds": False,
-            "variables": variables,
+            "primary_variables": primary_variables,
+            "timeseries_extra_variables": [
+                variable
+                for variable in stored_variables
+                if variable not in primary_variables
+            ],
+            "stored_variables": stored_variables,
+            "derived_features": cfg["preparation"].get("derived_features", {}),
             "machines": prepared.machines,
         },
         "output": {

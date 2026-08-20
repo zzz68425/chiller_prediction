@@ -134,9 +134,8 @@ def binned_corr(df: pd.DataFrame, x: str, y: str, bin_col: str,
     與偏相關的差別:偏相關假設共變量的效果是線性的,分箱法不假設任何函數形式。
     兩法結論一致才代表「控制住了」而不是「模型設定剛好如此」。
 
-    ⚠️ 分箱必須含 machine。第一版只分 cwrt,等於拿「控制 cwrt+machine」的偏相關
-    去比「只控制 cwrt」的分箱值,兩者本來就不該相等 —— 36 個配對只有 21 個一致,
-    而不一致的正好都是 machine 效應大的那些(含 oa_t 的配對)。
+    ⚠️ 分箱必須含 machine。只分 cwrt 等於拿「控制 cwrt+machine」的偏相關
+    去比「只控制 cwrt」的分箱值，兩者本來就不該相等；machine 效應大的配對尤其明顯。
     """
     cols = [x, y, bin_col] + ([MACHINE_COL] if also_by_machine else [])
     d = df[cols].replace([np.inf, -np.inf], np.nan).dropna()

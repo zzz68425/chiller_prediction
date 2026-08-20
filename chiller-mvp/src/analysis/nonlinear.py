@@ -50,7 +50,7 @@ def mutual_information_table(
     cfg: dict,
     center_by_machine: bool = True,
 ) -> pd.DataFrame:
-    """輸出 45 個配對的 MI；預設先移除各機台平均差。"""
+    """輸出所有無序配對的 MI；預設先移除各機台平均差。"""
     data = frame[[MACHINE_COL, *variables]].copy()
     if center_by_machine:
         data[variables] = data[variables] - data.groupby(MACHINE_COL)[variables].transform(

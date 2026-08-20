@@ -26,6 +26,8 @@ ROLE_TAGS = {
     "cwrt": "Drivers.ModbusTcpNetwork.CH.{m}.points.CWRT",
     "h_p": "Drivers.ModbusTcpNetwork.CH.{m}.points.H_P",
     "l_p": "Drivers.ModbusTcpNetwork.CH.{m}.points.L_P",
+    "cond_sat_t": "Drivers.ModbusTcpNetwork.CH.{m}.points.C_T",
+    "evap_sat_t": "Drivers.ModbusTcpNetwork.CH.{m}.points.E_T",
     "cop": "Drivers.ModbusTcpNetwork.BTU.PROGRAM.RF_{m}_COP",
 }
 

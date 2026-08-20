@@ -30,8 +30,23 @@ from src.analysis.prepare import (
     N_SAMPLES_COL,
     validate_analysis_frame,
 )
+from src.analysis.model_validation import (
+    ModelValidationResult,
+    default_predictors,
+    fit_model_validation,
+    predict_fixed_load_scenario,
+    selectable_predictors,
+    validate_model_selection,
+)
 from src.analysis.regression import RegressionResult, fit_pair_regression
-from src.preprocess.common import PROJECT_ROOT, load_config, resolve
+from src.analysis.robustness import (
+    CONFIDENCE_HIGH,
+    CONFIDENCE_MEDIUM,
+    DashboardBlocks,
+    fit_dashboard_blocks,
+)
+from src.preprocess.common import PROJECT_ROOT, duration_seconds, load_config, resolve
+from src.query import QueryResult, QuerySpec, execute_view_query
 
 CONFIG_PATH = PROJECT_ROOT / "config" / "analysis.yaml"
 
@@ -63,6 +78,103 @@ def cached_regression(
     )
     view = resampled_view(selected, frequency, list(cfg["variables"]["primary"]), cfg)
     return fit_pair_regression(view, x, y, method, grouping, cfg)
+
+
+@st.cache_resource(show_spinner="訓練 MLR 與 XGBoost，並執行時間外驗證…")
+def cached_model_validation(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machines: tuple[str, ...],
+    frequency: str,
+    target: str,
+    predictors: tuple[str, ...],
+    hac_hours: int,
+) -> ModelValidationResult:
+    """模型只在資料版本或完整設定改變時重訓。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), list(machines)
+    )
+    view = resampled_view(
+        selected,
+        frequency,
+        list(cfg["variables"]["primary"]),
+        cfg,
+    )
+    return fit_model_validation(
+        view,
+        target,
+        list(predictors),
+        frequency,
+        hac_hours,
+        cfg,
+    )
+
+
+@st.cache_data(show_spinner="估計係數並執行後台穩健性檢驗…")
+def cached_dashboard_blocks(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machine: str,
+    frequency: str,
+    target: str,
+    predictors: tuple[str, ...],
+) -> DashboardBlocks:
+    """規格曲線需要跑數十個模型，只在設定改變時重算。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), [machine]
+    )
+    return fit_dashboard_blocks(
+        selected, target, list(predictors), frequency, machine, cfg
+    )
+
+
+@st.cache_data(show_spinner="DuckDB 查詢中…")
+def cached_duckdb_view(
+    path: str,
+    modified_ns: int,
+    columns: tuple[str, ...],
+    start: str,
+    end_exclusive: str,
+    machines: tuple[str, ...],
+    frequency: str,
+    order_by: str,
+    descending: bool,
+    row_limit: int,
+    page_size: int,
+    offset: int,
+    minimum_completeness: float,
+    filter_column: str | None,
+    filter_operator: str | None,
+    filter_value: float | None,
+    allowed_columns: tuple[str, ...],
+) -> QueryResult:
+    """以 parquet 修改時間及完整查詢規格作為 DuckDB cache key。"""
+    del modified_ns
+    spec = QuerySpec(
+        columns=columns,
+        start=pd.Timestamp(start),
+        end_exclusive=pd.Timestamp(end_exclusive),
+        machines=machines,
+        frequency=frequency,
+        order_by=order_by,
+        descending=descending,
+        row_limit=row_limit,
+        page_size=page_size,
+        offset=offset,
+        minimum_completeness=minimum_completeness,
+        filter_column=filter_column,
+        filter_operator=filter_operator,
+        filter_value=filter_value,
+    )
+    return execute_view_query(path, spec, set(allowed_columns))
 
 
 def _format_metric(value: float) -> str:
@@ -147,6 +259,298 @@ def _page_rows(
 def _widget_key(prefix: str, *parts: object) -> str:
     payload = "|".join(map(str, parts)).encode("utf-8")
     return f"{prefix}_{hashlib.sha1(payload).hexdigest()[:12]}"
+
+
+def _timestamp_query_table(
+    view: pd.DataFrame,
+    selected_variables: list[str],
+) -> pd.DataFrame:
+    """建立時間趨勢與完整查詢表；不因量測缺值刪除整個時間桶。"""
+    variables = list(dict.fromkeys(selected_variables))
+    columns = [MACHINE_COL, *variables, N_SAMPLES_COL, COMPLETENESS_COL]
+    table = view[columns].reset_index()
+    table = table.rename(columns={table.columns[0]: "timestamp"})
+    return table.sort_values(["timestamp", MACHINE_COL], kind="stable").reset_index(
+        drop=True
+    )
+
+
+def _sample_timeseries_points(frame: pd.DataFrame, maximum: int) -> pd.DataFrame:
+    """依機台與變數平均分配繪圖點數，避免長時間範圍壓垮瀏覽器。"""
+    if maximum < 1:
+        raise ValueError("maximum 必須大於 0")
+    if len(frame) <= maximum:
+        return frame
+
+    groups = [
+        group.sort_values("timestamp", kind="stable")
+        for _, group in frame.groupby([MACHINE_COL, "variable"], sort=True)
+    ]
+    base, remainder = divmod(maximum, len(groups))
+    sampled: list[pd.DataFrame] = []
+    for position, group in enumerate(groups):
+        allocation = base + (1 if position < remainder else 0)
+        if allocation:
+            sampled.append(deterministic_sample(group, allocation))
+    if not sampled:
+        return frame.iloc[0:0].copy()
+    return pd.concat(sampled, ignore_index=True).sort_values(
+        ["timestamp", MACHINE_COL, "variable"], kind="stable"
+    )
+
+
+def _timeseries_segments(frame: pd.DataFrame, frequency: str) -> pd.DataFrame:
+    """替每條線建立連續區段；缺值或缺少時間桶後必須另起線段。"""
+    expected = pd.to_timedelta(duration_seconds(frequency), unit="s")
+    segmented: list[pd.DataFrame] = []
+    for (machine, variable), group in frame.groupby(
+        [MACHINE_COL, "variable"], sort=True
+    ):
+        group = group.sort_values("timestamp", kind="stable").copy()
+        valid = group["value"].notna()
+        follows_missing = ~valid.shift(fill_value=False)
+        timestamp_gap = group["timestamp"].diff().gt(expected)
+        segment_number = (follows_missing | timestamp_gap | ~valid).cumsum()
+        group["line_segment"] = (
+            str(machine)
+            + "|"
+            + str(variable)
+            + "|"
+            + segment_number.astype(str)
+        )
+        segmented.append(group)
+    if not segmented:
+        return frame.assign(line_segment=pd.Series(dtype="string"))
+    return pd.concat(segmented, ignore_index=True)
+
+
+def _timestamp_long(
+    view: pd.DataFrame,
+    selected_variables: list[str],
+    frequency: str,
+    cfg: dict,
+) -> pd.DataFrame:
+    """建立繪圖長表，保留原始值、單位與不跨缺口的線段識別。"""
+    table = _timestamp_query_table(view, selected_variables)
+    long = table.melt(
+        id_vars=["timestamp", MACHINE_COL],
+        value_vars=selected_variables,
+        var_name="variable",
+        value_name="value",
+    )
+    long = _timeseries_segments(long, frequency)
+    metadata = cfg.get("variables", {}).get("metadata", {})
+    display_names = {
+        variable: _variable_display(cfg, variable)
+        for variable in selected_variables
+    }
+    units = {
+        variable: str(metadata.get(variable, {}).get("unit", "—"))
+        for variable in selected_variables
+    }
+    long["variable_label"] = long["variable"].map(display_names)
+    long["unit"] = long["variable"].map(units)
+    return long
+
+
+def _standardize_timeseries(
+    frame: pd.DataFrame,
+) -> tuple[pd.DataFrame, list[str]]:
+    """在每個 ``machine × variable`` 內計算 Z-score，不改寫原始值。"""
+    standardized = frame.copy()
+    grouped = standardized.groupby([MACHINE_COL, "variable"], sort=False)["value"]
+    means = grouped.transform("mean")
+    standard_deviations = grouped.transform(lambda values: values.std(ddof=0))
+    usable = standard_deviations.gt(0) & np.isfinite(standard_deviations)
+    standardized["z_value"] = (
+        (standardized["value"] - means) / standard_deviations
+    ).where(usable)
+
+    warnings: list[str] = []
+    summary = (
+        standardized.dropna(subset=["value"])
+        .groupby([MACHINE_COL, "variable_label"], sort=True)["value"]
+        .agg(["count", lambda values: values.std(ddof=0)])
+        .reset_index()
+    )
+    summary.columns = [MACHINE_COL, "variable_label", "count", "std"]
+    unusable = summary[~summary["std"].gt(0) | ~np.isfinite(summary["std"])]
+    for row in unusable.itertuples(index=False):
+        warnings.append(
+            f"{row.machine}／{row.variable_label} 沒有變異或資料不足，無法計算 Z-score。"
+        )
+    return standardized, warnings
+
+
+def _timeseries_palette(cfg: dict) -> dict[str, str]:
+    """回傳固定的變數色盤，選取順序改變時顏色不漂移。"""
+    palette = [
+        "#2698A8",
+        "#43B929",
+        "#A818C7",
+        "#2463DC",
+        "#E07A1F",
+        "#D33F49",
+        "#7B61A8",
+        "#6B7280",
+        "#00876C",
+        "#B7791F",
+    ]
+    all_variables = list(
+        dict.fromkeys(
+            [
+                *cfg["variables"]["primary"],
+                *cfg["variables"].get("timeseries_extra", []),
+            ]
+        )
+    )
+    return {
+        variable: palette[position % len(palette)]
+        for position, variable in enumerate(all_variables)
+    }
+
+
+def _timeseries_color(
+    cfg: dict,
+    selected_variables: list[str],
+) -> alt.Color:
+    """建立 Altair 變數顏色編碼。"""
+    color_by_variable = _timeseries_palette(cfg)
+    display_names = {
+        variable: _variable_display(cfg, variable)
+        for variable in selected_variables
+    }
+    return alt.Color(
+        "variable_label:N",
+        title="變數",
+        scale=alt.Scale(
+            domain=[display_names[variable] for variable in selected_variables],
+            range=[color_by_variable[variable] for variable in selected_variables],
+        ),
+    )
+
+
+def _timestamp_chart(
+    view: pd.DataFrame,
+    selected_variables: list[str],
+    mode: str,
+    frequency: str,
+    cfg: dict,
+    maximum: int,
+) -> tuple[object | None, int, int, list[str]]:
+    """建立標準化疊圖、原始值分圖或最多雙軸的 timestamp 圖。"""
+    if not selected_variables:
+        return None, 0, 0, []
+    if mode == "dual_axis" and len(selected_variables) > 2:
+        raise ValueError("雙軸原始值模式最多只能選擇兩個變數")
+    if mode not in {"standardized", "faceted", "dual_axis"}:
+        raise ValueError(f"未知的 timestamp 顯示模式：{mode}")
+
+    long = _timestamp_long(view, selected_variables, frequency, cfg)
+    warnings: list[str] = []
+    value_field = "value"
+    if mode == "standardized":
+        long, warnings = _standardize_timeseries(long)
+        value_field = "z_value"
+    valid_long = long.dropna(subset=[value_field]).copy()
+    total = len(valid_long)
+    if valid_long.empty:
+        return None, 0, 0, warnings
+    plotted_frame = _sample_timeseries_points(valid_long, maximum)
+
+    x_axis = alt.X(
+        "timestamp:T",
+        title="timestamp（時間桶起點）",
+        axis=alt.Axis(format="%Y-%m-%d %H:%M", labelOverlap=True),
+    )
+    color = _timeseries_color(cfg, selected_variables)
+    stroke_dash = alt.StrokeDash(f"{MACHINE_COL}:N", title="機台")
+    original_tooltip = [
+        alt.Tooltip("timestamp:T", title="timestamp", format="%Y-%m-%d %H:%M:%S"),
+        alt.Tooltip(f"{MACHINE_COL}:N", title="機台"),
+        alt.Tooltip("variable_label:N", title="變數"),
+        alt.Tooltip("value:Q", title="原始值", format=".5g"),
+        alt.Tooltip("unit:N", title="單位"),
+    ]
+
+    if mode == "standardized":
+        chart = (
+            alt.Chart(plotted_frame)
+            .mark_line(strokeWidth=1.6, clip=True)
+            .encode(
+                x=x_axis,
+                y=alt.Y("z_value:Q", title="Z-score（各機台、各變數）"),
+                color=color,
+                strokeDash=stroke_dash,
+                detail=[alt.Detail("line_segment:N")],
+                tooltip=[
+                    *original_tooltip,
+                    alt.Tooltip("z_value:Q", title="Z-score", format="+.3f"),
+                ],
+            )
+            .properties(height=520)
+            .interactive(bind_y=False)
+        )
+        return chart, len(plotted_frame), total, warnings
+
+    if mode == "faceted":
+        chart = (
+            alt.Chart(plotted_frame)
+            .mark_line(strokeWidth=1.5, clip=True)
+            .encode(
+                x=x_axis,
+                y=alt.Y("value:Q", title="原始值", scale=alt.Scale(zero=False)),
+                row=alt.Row(
+                    "variable_label:N",
+                    title=None,
+                    header=alt.Header(
+                        labelAngle=0,
+                        labelAlign="left",
+                        labelFontSize=13,
+                        labelFontWeight="bold",
+                    ),
+                ),
+                color=color,
+                strokeDash=stroke_dash,
+                detail=[alt.Detail("line_segment:N")],
+                tooltip=original_tooltip,
+            )
+            .properties(height=180)
+            .resolve_scale(y="independent")
+            .interactive(bind_y=False)
+        )
+        return chart, len(plotted_frame), total, warnings
+
+    display_names = {
+        variable: _variable_display(cfg, variable)
+        for variable in selected_variables
+    }
+    color_by_variable = _timeseries_palette(cfg)
+    layers: list[alt.Chart] = []
+    for position, variable in enumerate(selected_variables):
+        axis = alt.Axis(
+            orient="left" if position == 0 else "right",
+            titleColor=color_by_variable[variable],
+        )
+        layers.append(
+            alt.Chart(plotted_frame[plotted_frame["variable"] == variable])
+            .mark_line(strokeWidth=1.6, clip=True)
+            .encode(
+                x=x_axis,
+                y=alt.Y("value:Q", title=display_names[variable], axis=axis),
+                color=color,
+                strokeDash=stroke_dash,
+                detail=[alt.Detail("line_segment:N")],
+                tooltip=original_tooltip,
+            )
+        )
+    chart = (
+        alt.layer(*layers)
+        .resolve_scale(y="independent")
+        .properties(height=520)
+        .interactive(bind_y=False)
+    )
+    return chart, len(plotted_frame), total, warnings
 
 
 def _regression_chart(
@@ -328,21 +732,709 @@ def _residual_charts(
     return residual_scatter + zero, residual_time + zero
 
 
+def _query_column_display(cfg: dict, column: str) -> str:
+    """資料檢視表使用的 SQL-like 短欄名與原始單位。"""
+    labels = {
+        "timestamp": "Time",
+        MACHINE_COL: "Machine",
+        "cop": "COP (#)",
+        "thermal_kw": "Cooling kW (kW)",
+        "flow": "CHW Flow (m³/Hr)",
+        "chrt": "CHWR (°C)",
+        "chst": "CHWS (°C)",
+        "chw_delta_t": "CHW ΔT (°C)",
+        "cwrt": "CWR (°C)",
+        "cwst": "CWS (°C)",
+        "cw_delta_t": "CW ΔT (°C)",
+        "h_p": "High P (kg/m³)",
+        "l_p": "Low P (kg/m³)",
+        "refrigerant_compression_ratio": "Compression Ratio (#)",
+        "refrigerant_pressure_delta": "Refrigerant ΔP (kg/m³)",
+        "cond_sat_t": "Condensing Sat. T (°C)",
+        "evap_sat_t": "Evaporating Sat. T (°C)",
+        "refrigerant_lift": "Refrigerant Lift (°C)",
+        "elec_kw": "Chiller kW (kW)",
+        "load_ratio": "Load Ratio (#; 1 = 100%)",
+        "oa_t": "Outdoor T (°C)",
+        N_SAMPLES_COL: "桶內樣本數",
+        COMPLETENESS_COL: "完整率 (0–1)",
+    }
+    return labels.get(column, _variable_display(cfg, column))
+
+
+def _panel_coefficient_chart(table: pd.DataFrame) -> alt.Chart:
+    """① 係數：標準化 β 橫條，向右代表使目標上升。"""
+    data = table.copy()
+    data["direction"] = np.where(
+        data["standardized_coefficient"] >= 0, "使功率上升", "使功率下降"
+    )
+    data.loc[data["role"].eq("load_control"), "direction"] = "負載控制"
+    order = (
+        data.assign(size=data["standardized_coefficient"].abs())
+        .sort_values("size", ascending=False)["label"]
+        .tolist()
+    )
+    return (
+        alt.Chart(data)
+        .mark_bar(height=18)
+        .encode(
+            x=alt.X("standardized_coefficient:Q", title="相對影響大小"),
+            y=alt.Y("label:N", title=None, sort=order),
+            color=alt.Color(
+                "direction:N",
+                title=None,
+                scale=alt.Scale(
+                    domain=["使功率上升", "使功率下降", "負載控制"],
+                    range=["#4C78A8", "#E45756", "#BAB0AC"],
+                ),
+            ),
+            tooltip=[
+                alt.Tooltip("label:N", title="變數"),
+                alt.Tooltip("raw_coefficient:Q", title="每單位影響", format="+.6g"),
+                alt.Tooltip("unit:N", title="單位"),
+                alt.Tooltip(
+                    "standardized_coefficient:Q", title="相對影響", format="+.3f"
+                ),
+            ],
+        )
+        .properties(height=max(140, 34 * len(data)))
+    )
+
+
+def _panel_trend_chart(paths: pd.DataFrame) -> alt.Chart:
+    """② 趨勢：滾動窗的標準化係數路徑。"""
+    return (
+        alt.Chart(paths)
+        .mark_line(point=False, strokeWidth=2.4)
+        .encode(
+            x=alt.X("window_start:T", title="滾動窗起始"),
+            y=alt.Y("standardized_coefficient:Q", title="相對影響大小"),
+            color=alt.Color("label:N", title="變數"),
+            tooltip=[
+                alt.Tooltip("label:N", title="變數"),
+                alt.Tooltip("window_start:T", title="窗起始"),
+                alt.Tooltip("window_end:T", title="窗結束"),
+                alt.Tooltip(
+                    "standardized_coefficient:Q", title="相對影響", format="+.3f"
+                ),
+                alt.Tooltip("n_rows:Q", title="列數", format="d"),
+            ],
+        )
+        .properties(height=260)
+    )
+
+
+def _model_coefficient_chart(
+    coefficients: pd.DataFrame,
+    cfg: dict,
+) -> alt.Chart:
+    """標準化多元係數與 HAC 95% CI；每台機台分面顯示。"""
+    table = coefficients.copy()
+    table["feature_label"] = table["feature"].map(
+        lambda value: _variable_display(cfg, str(value))
+    )
+    order = (
+        table.groupby("feature_label", observed=True)["standardized_coefficient"]
+        .apply(lambda values: float(values.abs().max()))
+        .sort_values(ascending=False)
+        .index.tolist()
+    )
+    base = alt.Chart(table)
+    intervals = base.mark_rule(strokeWidth=3).encode(
+        x=alt.X(
+            "standardized_ci_low:Q",
+            title="標準化 β（HAC 95% CI）",
+        ),
+        x2="standardized_ci_high:Q",
+        y=alt.Y("feature_label:N", title=None, sort=order),
+        color=alt.Color("role:N", title="角色"),
+        tooltip=[
+            alt.Tooltip("machine:N", title="機台"),
+            alt.Tooltip("feature_label:N", title="變數"),
+            alt.Tooltip(
+                "standardized_coefficient:Q", title="標準化 β", format="+.4f"
+            ),
+            alt.Tooltip("standardized_ci_low:Q", title="CI 下限", format="+.4f"),
+            alt.Tooltip("standardized_ci_high:Q", title="CI 上限", format="+.4f"),
+            alt.Tooltip("vif:Q", title="VIF", format=".2f"),
+        ],
+    )
+    points = base.mark_point(size=90, filled=True).encode(
+        x="standardized_coefficient:Q",
+        y=alt.Y("feature_label:N", title=None, sort=order),
+        color=alt.Color("role:N", title="角色"),
+        tooltip=[
+            alt.Tooltip("machine:N", title="機台"),
+            alt.Tooltip("feature_label:N", title="變數"),
+            alt.Tooltip("raw_coefficient:Q", title="原始係數", format="+.6g"),
+            alt.Tooltip(
+                "standardized_coefficient:Q", title="標準化 β", format="+.4f"
+            ),
+            alt.Tooltip("hac_pvalue:Q", title="HAC p-value", format=".4g"),
+            alt.Tooltip("vif:Q", title="VIF", format=".2f"),
+        ],
+    )
+    return (intervals + points).properties(width=420, height=260).facet(
+        column=alt.Column("machine:N", title="機台")
+    )
+
+
+def _model_metric_chart(metrics: pd.DataFrame) -> alt.Chart:
+    """只畫未參與訓練的 test RMSE。"""
+    table = metrics[metrics["split"].eq("test")].copy()
+    return (
+        alt.Chart(table)
+        .mark_bar()
+        .encode(
+            x=alt.X("machine:N", title="機台"),
+            xOffset="model:N",
+            y=alt.Y("rmse:Q", title="Test RMSE"),
+            color=alt.Color("model:N", title="模型"),
+            tooltip=[
+                alt.Tooltip("machine:N", title="機台"),
+                alt.Tooltip("model:N", title="模型"),
+                alt.Tooltip("n:Q", title="測試列數", format=","),
+                alt.Tooltip("mae:Q", title="MAE", format=".4f"),
+                alt.Tooltip("rmse:Q", title="RMSE", format=".4f"),
+                alt.Tooltip("r_squared:Q", title="R²", format=".4f"),
+            ],
+        )
+        .properties(height=320)
+    )
+
+
+def _model_prediction_chart(
+    predictions: pd.DataFrame,
+    maximum: int,
+) -> tuple[alt.Chart, int, int]:
+    """測試集 actual-vs-predicted；抽樣只影響散點。"""
+    source = predictions[predictions["split"].eq("test")].copy()
+    total = len(source)
+    sampled = deterministic_sample(source, maximum) if total > maximum else source
+    long = sampled.melt(
+        id_vars=["timestamp", MACHINE_COL, "actual"],
+        value_vars=["mlr_prediction", "xgb_prediction"],
+        var_name="model",
+        value_name="predicted",
+    )
+    long["model"] = long["model"].replace(
+        {"mlr_prediction": "MLR", "xgb_prediction": "XGBoost"}
+    )
+    chart = (
+        alt.Chart(long)
+        .mark_circle(size=24, opacity=0.35)
+        .encode(
+            x=alt.X("actual:Q", title="實際值"),
+            y=alt.Y("predicted:Q", title="預測值"),
+            color=alt.Color("model:N", title="模型"),
+            column=alt.Column(f"{MACHINE_COL}:N", title="機台"),
+            tooltip=[
+                alt.Tooltip("timestamp:T", title="timestamp"),
+                alt.Tooltip(f"{MACHINE_COL}:N", title="機台"),
+                alt.Tooltip("model:N", title="模型"),
+                alt.Tooltip("actual:Q", title="實際值", format=".4f"),
+                alt.Tooltip("predicted:Q", title="預測值", format=".4f"),
+            ],
+        )
+        .properties(width=360, height=320)
+    )
+    return chart, len(sampled), total
+
+
+def _model_importance_chart(importance: pd.DataFrame, cfg: dict) -> alt.Chart:
+    """XGBoost 在測試集上的 permutation importance。"""
+    table = importance.copy()
+    table["feature_label"] = table["feature"].map(
+        lambda value: _variable_display(cfg, str(value))
+    )
+    return (
+        alt.Chart(table)
+        .mark_bar()
+        .encode(
+            x=alt.X(
+                "positive_share:Q",
+                title="正向 importance 占比",
+                axis=alt.Axis(format="%"),
+            ),
+            y=alt.Y("feature_label:N", title=None, sort="-x"),
+            color=alt.Color("machine:N", title="機台"),
+            column=alt.Column("machine:N", title="機台"),
+            tooltip=[
+                alt.Tooltip("feature_label:N", title="變數"),
+                alt.Tooltip("importance_mean:Q", title="RMSE 增量", format=".4f"),
+                alt.Tooltip("positive_share:Q", title="正向占比", format=".1%"),
+                alt.Tooltip(
+                    "n_test_sample:Q", title="測試抽樣列數", format=","
+                ),
+            ],
+        )
+        .properties(width=360, height=260)
+    )
+
+
+def _render_duckdb_view(
+    path: Path,
+    modified_ns: int,
+    start: pd.Timestamp,
+    end_exclusive: pd.Timestamp,
+    machines: list[str],
+    frequency: str,
+    query_variables: list[str],
+    cfg: dict,
+) -> None:
+    """呈現表單式 DuckDB SELECT；不接受任意 SQL 或寫入語句。"""
+    st.subheader("資料檢視表")
+    #st.caption(
+        #"直接對 analysis_1min.parquet 執行參數化唯讀 SELECT。"
+        #"日期、機台與頻率沿用側邊欄；5／15 分鐘等頻率顯示桶內平均值。"
+    #)
+    default_columns = [
+        variable
+        for variable in cfg["dashboard"].get(
+            "query_default_columns", query_variables
+        )
+        if variable in query_variables
+    ]
+    with st.form("duckdb_query_form", border=True):
+        selected_columns = st.multiselect(
+            "SELECT 欄位",
+            query_variables,
+            default=default_columns,
+            format_func=lambda value: _query_column_display(cfg, value),
+            help="Time、Machine、桶內樣本數與完整率會固定顯示。",
+        )
+        filter_enabled = st.checkbox(
+            "啟用平均值條件（WHERE）",
+            value=False,
+            help="條件套用在所選頻率的桶內平均值，不是原始 1 分鐘單點。",
+        )
+        filter_left, filter_middle, filter_right = st.columns([2, 1, 1])
+        with filter_left:
+            filter_column = st.selectbox(
+                "條件欄位",
+                query_variables,
+                format_func=lambda value: _query_column_display(cfg, value),
+            )
+        with filter_middle:
+            filter_operator = st.selectbox("運算子", [">=", ">", "<=", "<", "="])
+        with filter_right:
+            filter_value = st.number_input("條件值", value=0.0, format="%.6f")
+
+        sort_left, sort_middle, limit_left, limit_right = st.columns(4)
+        sortable_columns = [
+            "timestamp",
+            MACHINE_COL,
+            *query_variables,
+            N_SAMPLES_COL,
+            COMPLETENESS_COL,
+        ]
+        with sort_left:
+            order_by = st.selectbox(
+                "ORDER BY",
+                sortable_columns,
+                format_func=lambda value: _query_column_display(cfg, value),
+            )
+        with sort_middle:
+            descending = st.checkbox("DESC（由大到小）", value=False)
+        with limit_left:
+            row_limit = st.selectbox(
+                "最大回傳列數",
+                [1_000, 5_000, 20_000, 50_000],
+                index=1,
+                format_func=lambda value: f"{value:,}",
+            )
+        with limit_right:
+            page_size = st.selectbox(
+                "每頁列數",
+                [100, 500, 1_000],
+                index=1,
+                format_func=lambda value: f"{value:,}",
+            )
+        submitted = st.form_submit_button("執行 DuckDB 查詢", type="primary")
+
+    if submitted:
+        st.session_state["duckdb_query_options"] = {
+            "columns": tuple(selected_columns),
+            "filter_column": filter_column if filter_enabled else None,
+            "filter_operator": filter_operator if filter_enabled else None,
+            "filter_value": float(filter_value) if filter_enabled else None,
+            "order_by": order_by,
+            "descending": bool(descending),
+            "row_limit": int(row_limit),
+            "page_size": int(page_size),
+        }
+
+    options = st.session_state.get("duckdb_query_options")
+    if options is None:
+        st.info("選好欄位與條件後，按「執行 DuckDB 查詢」。")
+        return
+
+    allowed_columns = tuple(query_variables)
+    query_args = {
+        "path": str(path),
+        "modified_ns": modified_ns,
+        "columns": tuple(options["columns"]),
+        "start": str(start),
+        "end_exclusive": str(end_exclusive),
+        "machines": tuple(machines),
+        "frequency": frequency,
+        "order_by": str(options["order_by"]),
+        "descending": bool(options["descending"]),
+        "row_limit": int(options["row_limit"]),
+        "page_size": int(options["page_size"]),
+        "minimum_completeness": float(cfg["resample"]["min_completeness"]),
+        "filter_column": options["filter_column"],
+        "filter_operator": options["filter_operator"],
+        "filter_value": options["filter_value"],
+        "allowed_columns": allowed_columns,
+    }
+    try:
+        first_page = cached_duckdb_view(offset=0, **query_args)
+    except (FileNotFoundError, RuntimeError, ValueError) as error:
+        st.error(str(error))
+        return
+
+    total_pages = max(
+        (first_page.total_rows + query_args["page_size"] - 1)
+        // query_args["page_size"],
+        1,
+    )
+    page_key = _widget_key(
+        "duckdb_page",
+        start,
+        end_exclusive,
+        tuple(machines),
+        frequency,
+        *options.values(),
+        modified_ns,
+    )
+    page = int(
+        st.number_input(
+            "查詢結果頁碼",
+            min_value=1,
+            max_value=total_pages,
+            value=1,
+            step=1,
+            key=page_key,
+        )
+    )
+    if page == 1:
+        result = first_page
+    else:
+        try:
+            result = cached_duckdb_view(
+                offset=(page - 1) * query_args["page_size"],
+                **query_args,
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as error:
+            st.error(str(error))
+            return
+
+    metrics = st.columns(4)
+    metrics[0].metric("查詢列數", f"{result.total_rows:,}")
+    metrics[1].metric("目前頁", f"{page:,}/{total_pages:,}")
+    metrics[2].metric("分析頻率", frequency)
+    metrics[3].metric("結果上限", f"{query_args['row_limit']:,}")
+
+    column_config: dict[str, object] = {
+        "timestamp": st.column_config.DatetimeColumn(
+            _query_column_display(cfg, "timestamp"),
+            format="YYYY-MM-DD HH:mm:ss",
+        ),
+        MACHINE_COL: _query_column_display(cfg, MACHINE_COL),
+        N_SAMPLES_COL: st.column_config.NumberColumn(
+            _query_column_display(cfg, N_SAMPLES_COL), format="%d"
+        ),
+        COMPLETENESS_COL: st.column_config.NumberColumn(
+            _query_column_display(cfg, COMPLETENESS_COL), format="%.3f"
+        ),
+    }
+    column_config.update(
+        {
+            variable: st.column_config.NumberColumn(
+                _query_column_display(cfg, variable), format="%.5g"
+            )
+            for variable in options["columns"]
+        }
+    )
+    st.dataframe(
+        result.data,
+        width="stretch",
+        hide_index=True,
+        column_config=column_config,
+    )
+    first_row = (page - 1) * query_args["page_size"] + 1 if result.total_rows else 0
+    last_row = first_row + len(result.data) - 1 if result.total_rows else 0
+    st.caption(
+        f"顯示第 {first_row:,}–{last_row:,} 列；Time 是 {frequency} 時間桶起點。"
+        "數值欄為桶內平均，沒有內插。"
+    )
+    if result.total_rows == query_args["row_limit"]:
+        st.warning("結果已達設定上限；可能仍有更多符合資料，請縮小日期範圍或提高上限。")
+
+    prepare_download = st.checkbox(
+        f"準備下載目前查詢結果（最多 {query_args['row_limit']:,} 列）",
+        key=_widget_key("duckdb_download", page_key),
+    )
+    if prepare_download:
+        try:
+            download_result = cached_duckdb_view(
+                offset=0,
+                **{
+                    **query_args,
+                    "page_size": query_args["row_limit"],
+                },
+            )
+        except (FileNotFoundError, RuntimeError, ValueError) as error:
+            st.error(str(error))
+        else:
+            st.download_button(
+                "下載查詢結果 CSV",
+                download_result.data.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"duckdb_view_{frequency}.csv",
+                mime="text/csv",
+            )
+
+    with st.expander("查看實際參數化 SQL", expanded=False):
+        st.code(result.sql, language="sql")
+        parameter_table = pd.DataFrame(
+            {
+                "position": range(1, len(result.parameters) + 1),
+                "value": [str(value) for value in result.parameters],
+            }
+        )
+        st.dataframe(parameter_table, width="stretch", hide_index=True)
+        st.caption(
+            "介面只產生 SELECT；欄名與運算子來自白名單，實際數值使用 ? 參數傳入。"
+        )
+
+
+
+def _render_parameter_panel(
+    cfg: dict,
+    path,
+    start: pd.Timestamp,
+    end_exclusive: pd.Timestamp,
+    machines: list[str],
+) -> None:
+    """參數看板：只顯示係數、趨勢與參數建議三塊。
+
+    規格曲線、滾動同號率與理論方向比對都在 ``robustness`` 後台執行，
+    這裡只用它們的結論決定建議卡是否出現與信心標籤，不呈現檢驗過程。
+    """
+    settings = cfg["robustness"]
+    load_control = str(settings["load_control"])
+    st.subheader("參數看板")
+    st.caption(
+        "顯示各參數對目標的影響、影響隨時間的變化，以及可調參數的預估效益。"
+        f"{_variable_display(cfg, load_control)} 固定作為負載控制。"
+    )
+
+    targets = [str(value) for value in cfg["model_validation"]["targets"]]
+    # 後台檢驗只跑 spec_curve.frequencies；畫面若用其他頻率，兩者就不是同一批資料。
+    panel_frequencies = [str(value) for value in settings["spec_curve"]["frequencies"]]
+    controls = st.columns([2, 1, 1, 3, 2])
+    with controls[0]:
+        target = st.selectbox(
+            "分析目標",
+            targets,
+            format_func=lambda value: _variable_display(cfg, value),
+            key="panel_target",
+        )
+    with controls[1]:
+        machine = st.selectbox("機台", machines, key="panel_machine")
+    with controls[2]:
+        frequency = st.selectbox(
+            "分析頻率",
+            panel_frequencies,
+            key="panel_frequency",
+            help="本分頁使用自己的頻率，與側邊欄無關；只開放後台檢驗涵蓋的頻率。",
+        )
+    options = [
+        variable
+        for variable in settings["candidate_pool"]
+        if variable != target and variable != load_control
+    ]
+    default = [name for name in ("cwrt", "chst", "flow", "oa_t") if name in options]
+    with controls[3]:
+        predictors = st.multiselect(
+            "納入分析的參數",
+            options,
+            default=default or options[:1],
+            format_func=lambda value: _variable_display(cfg, value),
+            key=f"panel_predictors_{target}",
+        )
+    with controls[4]:
+        st.write("")
+        run = st.button("更新分析", type="primary", key="panel_run")
+
+    signature = (
+        str(start),
+        str(end_exclusive),
+        machine,
+        frequency,
+        target,
+        tuple(predictors),
+        path.stat().st_mtime_ns,
+    )
+    if run:
+        st.session_state["panel_signature"] = signature
+    if not predictors:
+        st.info("請至少選擇一個參數。")
+        return
+    if st.session_state.get("panel_signature") != signature:
+        st.caption("設定改變後請按「更新分析」。")
+        return
+
+    try:
+        blocks = cached_dashboard_blocks(
+            str(path),
+            path.stat().st_mtime_ns,
+            str(start),
+            str(end_exclusive),
+            machine,
+            frequency,
+            target,
+            tuple(predictors),
+        )
+    except ValueError as error:
+        st.error(str(error))
+        return
+
+    target_label = _variable_display(cfg, target)
+
+    st.markdown(f"#### ① 各參數對{_display_label_short(cfg, target)}的影響")
+    st.caption("長條長度代表相對影響大小；向右為使數值上升，向左為使數值下降。")
+    st.altair_chart(
+        _panel_coefficient_chart(blocks.coefficients.table), width="stretch"
+    )
+    st.code(blocks.coefficients.formula, language=None)
+    st.caption(
+        f"機台 {blocks.coefficients.machine}｜有效資料 {blocks.coefficients.n_rows:,} 筆"
+        f"｜平均{_display_label_short(cfg, target)} {blocks.coefficients.target_mean:,.2f}"
+    )
+    with st.expander("每單位影響（原始單位）", expanded=False):
+        table = blocks.coefficients.table.copy()
+        table["role"] = table["role"].replace(
+            {"load_control": "負載控制", "predictor": "分析參數"}
+        )
+        st.dataframe(
+            table[
+                [
+                    "label",
+                    "unit",
+                    "role",
+                    "raw_coefficient",
+                    "ci_low",
+                    "ci_high",
+                    "ci_crosses_zero",
+                ]
+            ],
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "label": "參數",
+                "unit": "單位",
+                "role": "角色",
+                "raw_coefficient": st.column_config.NumberColumn(
+                    "每單位影響", format="%+.6g"
+                ),
+                "ci_low": st.column_config.NumberColumn("下限", format="%+.6g"),
+                "ci_high": st.column_config.NumberColumn("上限", format="%+.6g"),
+                "ci_crosses_zero": "區間跨 0",
+            },
+        )
+
+    st.markdown("#### ② 影響隨時間的變化")
+    if blocks.trend.paths.empty:
+        st.info("目前期間不足以形成滾動窗，無法顯示趨勢。")
+    else:
+        window_days = int(cfg["robustness"]["rolling"]["window_days"])
+        step_days = int(cfg["robustness"]["rolling"]["step_days"])
+        st.caption(
+            f"每個點以往前 {window_days} 天的資料估計，每 {step_days} 天更新一次。"
+        )
+        st.altair_chart(_panel_trend_chart(blocks.trend.paths), width="stretch")
+        moved = blocks.trend.summary.assign(
+            change=(
+                blocks.trend.summary["last"] - blocks.trend.summary["first"]
+            ).abs()
+        ).sort_values("change", ascending=False)
+        if not moved.empty:
+            top = moved.iloc[0]
+            st.caption(
+                f"變化最大的是{top['label']}，相對影響由 {top['first']:+.2f} "
+                f"變為 {top['last']:+.2f}（共 {int(top['n_windows'])} 個窗）。"
+            )
+
+    st.markdown("#### ③ 參數建議")
+    st.caption(f"在相同{_display_label_short(cfg, load_control)}下的預估效益。")
+    cards = blocks.suggestions.cards
+    if cards.empty:
+        st.info("目前沒有設定可調參數。")
+    else:
+        columns = st.columns(len(cards))
+        for column, row in zip(columns, cards.to_dict("records")):
+            with column:
+                _render_suggestion_card(row, target_label)
+
+    for warning in blocks.warnings:
+        st.caption(warning)
+
+
+def _display_label_short(cfg: dict, variable: str) -> str:
+    item = cfg.get("variables", {}).get("metadata", {}).get(variable, {})
+    return str(item.get("label", variable)).split("（")[0]
+
+
+def _render_suggestion_card(row: dict, target_label: str) -> None:
+    """單張建議卡；沒通過後台檢驗時只給一句話原因，不談模型準不準。"""
+    badges = {
+        CONFIDENCE_HIGH: ("🟢", "信心 高"),
+        CONFIDENCE_MEDIUM: ("🟡", "信心 中"),
+    }
+    with st.container(border=True):
+        icon, text = badges.get(str(row["confidence"]), ("⚪", "資料不足"))
+        st.markdown(f"**{row['label']}**　{icon} {text}")
+        unit = str(row["unit"])
+        step = float(row["step"])
+        st.caption(f"{row['hint']}：每{'降' if step < 0 else '升'} {abs(step):g} {unit}")
+        if not bool(row["available"]):
+            st.markdown("### —")
+            st.caption(str(row["reason"]))
+            return
+        low, high = float(row["power_low_pct"]), float(row["power_high_pct"])
+        st.markdown(f"### {min(low, high):+.1f}% ~ {max(low, high):+.1f}%")
+        st.caption(
+            f"{target_label}變化幅度｜COP {float(row['cop_before']):.2f} → "
+            f"{min(float(row['cop_low']), float(row['cop_high'])):.2f} ~ "
+            f"{max(float(row['cop_low']), float(row['cop_high'])):.2f}"
+        )
+
+
 def main() -> None:
     st.set_page_config(page_title="Chiller Correlation Explorer", layout="wide")
     cfg = load_config(CONFIG_PATH)
     variables = list(cfg["variables"]["primary"])
+    timeseries_variables = list(
+        dict.fromkeys(
+            [
+                *variables,
+                *cfg["variables"].get("timeseries_extra", []),
+            ]
+        )
+    )
     path = resolve(cfg, "data_dir") / cfg["input"]["analysis_file"]
     if not path.exists():
         st.error("找不到 analysis_1min.parquet，請先執行 `python -m scripts.prepare_analysis`。")
         st.stop()
 
     frame = load_analysis(str(path), path.stat().st_mtime_ns)
-    all_machines = validate_analysis_frame(frame, variables, cfg)
+    all_machines = validate_analysis_frame(frame, timeseries_variables, cfg)
     first_day, last_day = _date_range(frame)
 
-    st.title("冰水主機 value 相關性探索")
-    st.caption("真實 BMS 資料｜不內插｜運轉條件 elec_kw > 0｜相關不等於因果")
+    st.title("國家級數據中心空調系統數據相關性分析")
+    #st.caption("真實 BMS 資料｜不內插｜運轉條件 elec_kw > 0｜相關不等於因果")
 
     with st.sidebar:
         st.header("篩選條件")
@@ -388,7 +1480,7 @@ def main() -> None:
     if len(selected) < 3:
         st.warning("目前篩選條件下資料不足。")
         st.stop()
-    view = resampled_view(selected, frequency, variables, cfg)
+    view = resampled_view(selected, frequency, timeseries_variables, cfg)
     if len(view) < 3:
         st.warning("降頻後資料不足。")
         st.stop()
@@ -399,9 +1491,190 @@ def main() -> None:
     x_label = _variable_display(cfg, x)
     y_label = _variable_display(cfg, y)
 
-    # 現階段只開放單變數 OLS 與相關矩陣。Lag、Partial、MI、Verdict、品質頁與
-    # 多元目標分析的後端程式仍保留，但不在 Dashboard 建立分頁或觸發計算。
-    overview, matrix_tab = st.tabs(["OLS 線性回歸", "相關矩陣"])
+    # 現階段開放既有探索功能及具有時間外測試的模型驗證。
+    # Lag、Partial、MI、Verdict、品質頁與舊版樣本內多元 UI 仍不建立分頁。
+    panel_tab, timestamp_tab, query_tab, overview, matrix_tab, model_tab = st.tabs(
+        [
+            "參數看板",
+            "Timestamp 趨勢查詢",
+            "資料檢視表",
+            "OLS 線性回歸",
+            "相關矩陣",
+            "模型驗證",
+        ]
+    )
+
+    with panel_tab:
+        _render_parameter_panel(
+            cfg, path, start, end_exclusive, selected_machines
+        )
+
+    with timestamp_tab:
+        st.subheader("Timestamp 趨勢查詢")
+        st.caption(
+            "使用側邊欄的日期、機台與分析頻率查詢時間趨勢；可用滑鼠框選或滾輪縮放時間軸。"
+        )
+        selector_variables, selector_mode = st.columns([3, 2])
+        with selector_variables:
+            default_trend_variables = [
+                variable
+                for variable in cfg["dashboard"].get(
+                    "timeseries_default_variables", ["elec_kw", "cwrt"]
+                )
+                if variable in timeseries_variables
+            ]
+            trend_variables = st.multiselect(
+                "顯示變數（可複選）",
+                timeseries_variables,
+                default=default_trend_variables,
+                format_func=lambda value: _variable_display(cfg, value),
+                max_selections=int(cfg["dashboard"]["timeseries_max_variables"]),
+                key="timestamp_variables",
+                help="最多選擇 6 個變數；顏色表示變數，線型表示機台。",
+            )
+        with selector_mode:
+            mode_labels = {
+                "標準化趨勢": "standardized",
+                "原始值分圖": "faceted",
+                "雙軸原始值": "dual_axis",
+            }
+            selected_mode_label = st.radio(
+                "顯示模式",
+                list(mode_labels),
+                horizontal=True,
+                key="timestamp_display_mode",
+                help=(
+                    "標準化適合比較轉折；分圖保留各變數尺度；雙軸只接受一至兩個變數。"
+                ),
+            )
+            timestamp_mode = mode_labels[selected_mode_label]
+
+        if not trend_variables:
+            st.info("請至少選擇一個要顯示的變數。")
+        else:
+            trend_table = _timestamp_query_table(view, trend_variables)
+            if timestamp_mode == "dual_axis" and len(trend_variables) > 2:
+                st.warning("雙軸原始值最多只能選擇兩個變數；請減少變數或切換其他模式。")
+                chart = None
+            else:
+                chart, plotted, total_points, trend_warnings = _timestamp_chart(
+                    view,
+                    trend_variables,
+                    timestamp_mode,
+                    frequency,
+                    cfg,
+                    int(cfg["dashboard"]["timeseries_max_points"]),
+                )
+                for warning in trend_warnings:
+                    st.warning(warning)
+                if chart is None:
+                    st.warning("目前篩選條件下，選定變數沒有可顯示的數值。")
+                else:
+                    st.altair_chart(chart, width="stretch")
+                    sampling_text = (
+                        f"圖表顯示全部 {total_points:,} 個數值點。"
+                        if plotted == total_points
+                        else (
+                            f"完整資料有 {total_points:,} 個數值點；為維持互動效能，"
+                            f"圖表等距顯示 {plotted:,} 點。"
+                        )
+                    )
+                    mode_explanation = {
+                        "standardized": (
+                            "Z-score 依目前期間內的每台機台、每個變數分別計算；"
+                            "tooltip 仍顯示原始值與單位。"
+                        ),
+                        "faceted": "每個變數使用獨立 Y 軸，圖與圖之間只比較時間變化。",
+                        "dual_axis": "第一個變數使用左軸，第二個變數使用右軸。",
+                    }[timestamp_mode]
+                    st.caption(
+                        f"{sampling_text} {mode_explanation} 線與線之間不補值；"
+                        f"timestamp 是 {frequency} 時間桶起點。"
+                    )
+
+        if trend_variables:
+            with st.expander(
+                f"完整 Timestamp 資料（原始值、未做繪圖抽樣，共 {len(trend_table):,} 列）",
+                expanded=False,
+            ):
+                page_sizes = [
+                    int(size) for size in cfg["dashboard"]["full_table_page_sizes"]
+                ]
+                default_page_size = int(
+                    cfg["dashboard"]["full_table_default_page_size"]
+                )
+                trend_signature = (
+                    start,
+                    end_exclusive,
+                    tuple(selected_machines),
+                    frequency,
+                    tuple(trend_variables),
+                )
+                page_size = st.selectbox(
+                    "每頁筆數",
+                    page_sizes,
+                    index=page_sizes.index(default_page_size),
+                    key=_widget_key("timestamp_table_page_size", *trend_signature),
+                )
+                total_pages = max(
+                    (len(trend_table) + page_size - 1) // page_size, 1
+                )
+                page = int(
+                    st.number_input(
+                        "頁碼",
+                        min_value=1,
+                        max_value=total_pages,
+                        value=1,
+                        step=1,
+                        key=_widget_key(
+                            "timestamp_table_page", *trend_signature, page_size
+                        ),
+                    )
+                )
+                page_table, _, first_row, last_row = _page_rows(
+                    trend_table, page, page_size
+                )
+                column_config: dict[str, object] = {
+                    "timestamp": st.column_config.DatetimeColumn(
+                        "timestamp", format="YYYY-MM-DD HH:mm:ss"
+                    ),
+                    MACHINE_COL: "機台",
+                    N_SAMPLES_COL: st.column_config.NumberColumn(
+                        "桶內樣本數", format="%d"
+                    ),
+                    COMPLETENESS_COL: st.column_config.NumberColumn(
+                        "完整率 (0–1)", format="%.3f"
+                    ),
+                }
+                column_config.update(
+                    {
+                        variable: _variable_display(cfg, variable)
+                        for variable in trend_variables
+                    }
+                )
+                st.dataframe(
+                    page_table,
+                    width="stretch",
+                    hide_index=True,
+                    column_config=column_config,
+                )
+                st.caption(
+                    f"第 {page:,}/{total_pages:,} 頁｜顯示第 {first_row:,}–{last_row:,} 列，"
+                    f"總計 {len(trend_table):,} 列。完整表保留量測缺值，"
+                    "不以繪圖點數限制。"
+                )
+
+    with query_tab:
+        _render_duckdb_view(
+            path,
+            path.stat().st_mtime_ns,
+            start,
+            end_exclusive,
+            selected_machines,
+            frequency,
+            timeseries_variables,
+            cfg,
+        )
 
     with overview:
         columns = st.columns(3)
@@ -411,6 +1684,11 @@ def main() -> None:
 
         st.divider()
         st.subheader("OLS 線性回歸")
+        if "cop" in {x, y}:
+            st.info(
+                "COP 使用 BMS 原始點位，不以製冷量／主機功率重算；"
+                "零值、負值與極端值依目前規則保留，因此可能明顯影響 OLS。"
+            )
         grouping_label = st.radio(
             "模型分組",
             ["分機台", "合併"],
@@ -420,8 +1698,8 @@ def main() -> None:
         )
         regression_method = "ols"
         regression_grouping = "per_machine" if grouping_label == "分機台" else "pooled"
-        if regression_grouping == "pooled" and len(selected_machines) > 1:
-            st.warning("合併模型沒有控制 machine，可能混入機台、季節與負載範圍差異。")
+        #if regression_grouping == "pooled" and len(selected_machines) > 1:
+            #st.warning("合併模型沒有控制 machine，可能混入機台、季節與負載範圍差異。")
 
         regression = cached_regression(
             str(path),
@@ -610,6 +1888,416 @@ def main() -> None:
                 with residual_right:
                     st.altair_chart(residual_time, width="stretch")
                     st.caption("殘差長時間同方向或 lag-1 偏高，代表時間相依仍存在。")
+
+    with model_tab:
+        st.subheader("MLR 與 XGBoost 時間外驗證")
+        st.caption(
+            "每台機台分開建模；兩種模型使用同一批共同完整列，以及依 timestamp 排序的"
+            "訓練 60%／驗證 20%／測試 20%。Tagname threshold 不參與選樣或模型。"
+        )
+        model_settings = cfg["model_validation"]
+        selector_target, selector_features, selector_hac = st.columns([2, 5, 2])
+        with selector_target:
+            model_targets = list(model_settings["targets"])
+            model_target = st.selectbox(
+                "分析目標",
+                model_targets,
+                format_func=lambda value: _variable_display(cfg, value),
+                key="model_validation_target",
+            )
+        model_predictor_options = selectable_predictors(cfg, model_target)
+        with selector_features:
+            model_predictors = st.multiselect(
+                "解釋變數",
+                model_predictor_options,
+                default=default_predictors(cfg, model_target),
+                format_func=lambda value: _variable_display(cfg, value),
+                key=f"model_validation_predictors_{model_target}",
+                help=(
+                    "thermal_kw 由系統固定作為負載控制，不需重複選。"
+                    "確定性洩漏欄位不會出現在選單。"
+                ),
+            )
+        with selector_hac:
+            hac_options = [
+                int(value) for value in model_settings["hac_hours_options"]
+            ]
+            default_hac = int(model_settings["default_hac_hours"])
+            model_hac_hours = st.selectbox(
+                "HAC 時間窗",
+                hac_options,
+                index=hac_options.index(default_hac),
+                format_func=lambda value: f"{value} 小時",
+                key="model_validation_hac",
+                help="只修正 MLR 標準誤與信賴區間，不改變係數。",
+            )
+
+        st.info(
+            "負載控制固定使用冰水主機製冷量 thermal_kw。它不是清洗門檻；"
+            "固定負載情境會把調整前後的 thermal_kw 設為完全相同的數值。"
+        )
+        selection_error: str | None = None
+        try:
+            validate_model_selection(view, model_target, model_predictors, cfg)
+        except ValueError as error:
+            selection_error = str(error)
+            st.error(selection_error)
+
+        model_signature = (
+            str(start),
+            str(end_exclusive),
+            tuple(selected_machines),
+            frequency,
+            model_target,
+            tuple(model_predictors),
+            int(model_hac_hours),
+            path.stat().st_mtime_ns,
+        )
+        if st.button(
+            "執行模型驗證",
+            type="primary",
+            disabled=selection_error is not None,
+            key="run_model_validation",
+        ):
+            st.session_state["model_validation_signature"] = model_signature
+
+        if st.session_state.get("model_validation_signature") != model_signature:
+            st.caption(
+                "設定改變後請按「執行模型驗證」。一般切換結果分頁或調整固定負載情境"
+                "不會重新訓練模型。"
+            )
+        elif selection_error is None:
+            try:
+                validation_result = cached_model_validation(
+                    str(path),
+                    path.stat().st_mtime_ns,
+                    str(start),
+                    str(end_exclusive),
+                    tuple(selected_machines),
+                    frequency,
+                    model_target,
+                    tuple(model_predictors),
+                    int(model_hac_hours),
+                )
+            except (RuntimeError, ValueError) as error:
+                st.error(str(error))
+            else:
+                for warning in validation_result.warnings:
+                    st.warning(warning)
+
+                linear_tab, comparison_tab, scenario_tab = st.tabs(
+                    ["線性解釋", "模型比較", "固定製冷量情境"]
+                )
+                with linear_tab:
+                    st.markdown("#### 實際多元 OLS 算式")
+                    for row in validation_result.formulas.itertuples(index=False):
+                        st.markdown(f"**{row.machine}**")
+                        st.code(row.formula, language=None)
+                        st.caption(
+                            f"訓練列數 {row.n_train:,}｜訓練 Adjusted R² "
+                            f"{row.adjusted_r_squared_train:.4f}｜"
+                            f"設計矩陣 rank {row.rank}/{row.feature_count}"
+                        )
+
+                    st.altair_chart(
+                        _model_coefficient_chart(
+                            validation_result.coefficients, cfg
+                        ),
+                        width="stretch",
+                    )
+                    coefficient_table = validation_result.coefficients.copy()
+                    coefficient_table["feature_label"] = coefficient_table[
+                        "feature"
+                    ].map(lambda value: _variable_display(cfg, str(value)))
+                    coefficient_table["role"] = coefficient_table["role"].replace(
+                        {"load_control": "固定負載控制", "predictor": "解釋變數"}
+                    )
+                    st.dataframe(
+                        coefficient_table[
+                            [
+                                "machine",
+                                "feature",
+                                "feature_label",
+                                "role",
+                                "raw_coefficient",
+                                "standardized_coefficient",
+                                "standardized_ci_low",
+                                "standardized_ci_high",
+                                "hac_pvalue",
+                                "ci_crosses_zero",
+                                "vif",
+                                "vif_high",
+                            ]
+                        ],
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "machine": "機台",
+                            "feature": "欄名",
+                            "feature_label": "實際名稱",
+                            "role": "模型角色",
+                            "raw_coefficient": st.column_config.NumberColumn(
+                                "原始係數", format="%+.6g"
+                            ),
+                            "standardized_coefficient": st.column_config.NumberColumn(
+                                "標準化 β", format="%+.4f"
+                            ),
+                            "standardized_ci_low": st.column_config.NumberColumn(
+                                "HAC CI 下限", format="%+.4f"
+                            ),
+                            "standardized_ci_high": st.column_config.NumberColumn(
+                                "HAC CI 上限", format="%+.4f"
+                            ),
+                            "hac_pvalue": st.column_config.NumberColumn(
+                                "HAC p-value", format="%.4g"
+                            ),
+                            "ci_crosses_zero": "CI 跨 0",
+                            "vif": st.column_config.NumberColumn("VIF", format="%.2f"),
+                            "vif_high": "高 VIF",
+                        },
+                    )
+                    st.caption(
+                        "原始係數保留實際單位；標準化 β 用來比較同一模型內的相對幅度。"
+                        "係數不是影響百分比；高 VIF 代表個別係數難以拆開解讀。"
+                    )
+
+                    with st.expander("時間切分與共同完整列", expanded=False):
+                        st.dataframe(
+                            validation_result.splits,
+                            width="stretch",
+                            hide_index=True,
+                        )
+                        st.caption(
+                            "切分在每台機台內依 timestamp 進行；同一筆資料不會跨越不同切分。"
+                        )
+
+                with comparison_tab:
+                    st.altair_chart(
+                        _model_metric_chart(validation_result.metrics),
+                        width="stretch",
+                    )
+                    comparison_table = validation_result.comparisons.copy()
+                    comparison_table["xgb_rmse_improvement_pct"] = (
+                        comparison_table["xgb_rmse_improvement"] * 100.0
+                    )
+                    st.dataframe(
+                        comparison_table,
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "machine": "機台",
+                            "mlr_test_rmse": st.column_config.NumberColumn(
+                                "MLR Test RMSE", format="%.4f"
+                            ),
+                            "xgb_test_rmse": st.column_config.NumberColumn(
+                                "XGBoost Test RMSE", format="%.4f"
+                            ),
+                            "xgb_rmse_improvement": None,
+                            "xgb_rmse_improvement_pct": st.column_config.NumberColumn(
+                                "XGBoost RMSE 改善", format="%+.1f%%"
+                            ),
+                            "mlr_test_r_squared": st.column_config.NumberColumn(
+                                "MLR Test R²", format="%.4f"
+                            ),
+                            "xgb_test_r_squared": st.column_config.NumberColumn(
+                                "XGBoost Test R²", format="%.4f"
+                            ),
+                            "interpretation": "判讀",
+                        },
+                    )
+                    st.dataframe(
+                        validation_result.metrics,
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "machine": "機台",
+                            "model": "模型",
+                            "split": "資料段",
+                            "n": st.column_config.NumberColumn("n", format="%d"),
+                            "mae": st.column_config.NumberColumn("MAE", format="%.4f"),
+                            "rmse": st.column_config.NumberColumn(
+                                "RMSE", format="%.4f"
+                            ),
+                            "r_squared": st.column_config.NumberColumn(
+                                "R²", format="%.4f"
+                            ),
+                        },
+                    )
+
+                    prediction_chart, plotted_predictions, total_predictions = (
+                        _model_prediction_chart(
+                            validation_result.predictions,
+                            int(cfg["dashboard"]["scatter_max_points"]),
+                        )
+                    )
+                    st.altair_chart(prediction_chart, width="stretch")
+                    st.caption(
+                        f"Actual-vs-predicted 散點顯示 {plotted_predictions:,}/"
+                        f"{total_predictions:,} 筆測試列；所有指標仍使用完整測試集。"
+                    )
+
+                    st.markdown("#### XGBoost 測試集 permutation importance")
+                    st.altair_chart(
+                        _model_importance_chart(validation_result.importance, cfg),
+                        width="stretch",
+                    )
+                    st.caption(
+                        "占比只描述打亂單一欄位後 Test RMSE 的增加量，不是因果比例。"
+                        "高度相關特徵會互相分攤 importance。"
+                    )
+
+                with scenario_tab:
+                    available_machines = sorted(validation_result.bundles)
+                    scenario_machine = st.selectbox(
+                        "機台",
+                        available_machines,
+                        key="model_scenario_machine",
+                    )
+                    bundle = validation_result.bundles[scenario_machine]
+                    load_series = bundle.reference[bundle.load_control].astype(float)
+                    scenario_load = float(load_series.median())
+                    scenario_controls = st.columns(4)
+                    with scenario_controls[0]:
+                        fixed_load = float(
+                            st.number_input(
+                                "固定製冷量 (kW)",
+                                value=scenario_load,
+                                step=1.0,
+                                format="%.2f",
+                                key=f"fixed_load_{scenario_machine}_{model_target}",
+                            )
+                        )
+                    controllable = [
+                        feature
+                        for feature in model_settings["controllable_features"]
+                        if feature in bundle.features
+                    ]
+                    if not controllable:
+                        st.info(
+                            "目前模型沒有選入 CHST、Flow 或 CWRT，無法建立可調參數情境。"
+                        )
+                    else:
+                        with scenario_controls[1]:
+                            scenario_parameter = st.selectbox(
+                                "調整參數",
+                                controllable,
+                                format_func=lambda value: _variable_display(cfg, value),
+                                key=f"scenario_parameter_{scenario_machine}_{model_target}",
+                            )
+                        parameter_unit = str(
+                            cfg["variables"]["metadata"]
+                            .get(scenario_parameter, {})
+                            .get("unit", "")
+                        )
+                        parameter_step = 0.1 if parameter_unit == "°C" else 1.0
+                        with scenario_controls[2]:
+                            scenario_delta = float(
+                                st.number_input(
+                                    f"調整量 ({parameter_unit or '原始單位'})",
+                                    value=-0.5
+                                    if parameter_unit == "°C"
+                                    else -1.0,
+                                    step=parameter_step,
+                                    format="%.2f",
+                                    key=(
+                                        f"scenario_delta_{scenario_machine}_"
+                                        f"{model_target}_{scenario_parameter}"
+                                    ),
+                                )
+                            )
+                        support_labels = {
+                            "目前製冷量 ±5%": "relative_band",
+                            "相同負載十分位": "decile",
+                        }
+                        with scenario_controls[3]:
+                            support_label = st.selectbox(
+                                "歷史支持範圍",
+                                list(support_labels),
+                                key=f"support_method_{scenario_machine}_{model_target}",
+                            )
+                        scenario_result = predict_fixed_load_scenario(
+                            validation_result,
+                            scenario_machine,
+                            fixed_load,
+                            scenario_parameter,
+                            scenario_delta,
+                            support_labels[support_label],
+                            cfg,
+                        )
+                        for warning in scenario_result.warnings:
+                            st.warning(warning)
+
+                        support_row = scenario_result.support.iloc[0]
+                        support_columns = st.columns(3)
+                        support_columns[0].metric(
+                            "固定製冷量",
+                            f"{fixed_load:,.2f} kW",
+                            help="MLR 與 XGBoost 的調整前後輸入皆使用此完全相同數值。",
+                        )
+                        support_columns[1].metric(
+                            "相近負載歷史列",
+                            f"{int(support_row['support_rows']):,}",
+                        )
+                        support_columns[2].metric(
+                            "歷史負載範圍",
+                            f"{support_row['load_lower']:,.1f}–"
+                            f"{support_row['load_upper']:,.1f} kW",
+                        )
+                        scenario_predictions = scenario_result.predictions.copy()
+                        scenario_predictions["change_percent_pct"] = (
+                            scenario_predictions["change_percent"] * 100.0
+                        )
+                        st.dataframe(
+                            scenario_predictions,
+                            width="stretch",
+                            hide_index=True,
+                            column_config={
+                                "machine": "機台",
+                                "model": "模型",
+                                "target": "目標",
+                                "baseline_prediction": st.column_config.NumberColumn(
+                                    "調整前預測", format="%.4f"
+                                ),
+                                "scenario_prediction": st.column_config.NumberColumn(
+                                    "調整後預測", format="%.4f"
+                                ),
+                                "change": st.column_config.NumberColumn(
+                                    "預測變化", format="%+.4f"
+                                ),
+                                "change_percent": None,
+                                "change_percent_pct": st.column_config.NumberColumn(
+                                    "相對變化", format="%+.2f%%"
+                                ),
+                            },
+                        )
+                        st.caption(
+                            f"{support_label} 只用來建立其他欄位的歷史基準與支持範圍；"
+                            "真正送入兩個情境模型的 thermal_kw 都固定為上方同一數值。"
+                        )
+                        with st.expander("查看調整前後完整模型輸入", expanded=False):
+                            input_table = scenario_result.inputs.copy()
+                            input_table["variable_label"] = input_table[
+                                "variable"
+                            ].map(lambda value: _variable_display(cfg, str(value)))
+                            st.dataframe(
+                                input_table,
+                                width="stretch",
+                                hide_index=True,
+                                column_config={
+                                    "variable": "欄名",
+                                    "variable_label": "實際名稱",
+                                    "baseline": st.column_config.NumberColumn(
+                                        "調整前", format="%.4f"
+                                    ),
+                                    "scenario": st.column_config.NumberColumn(
+                                        "調整後", format="%.4f"
+                                    ),
+                                    "delta": st.column_config.NumberColumn(
+                                        "差值", format="%+.4f"
+                                    ),
+                                    "fixed": "固定不變",
+                                },
+                            )
 
     _DISABLED_TARGET_UI = r"""
     暫停顯示：多元目標分析 UI。後端 src/analysis/target.py 仍保留。
@@ -903,7 +2591,8 @@ def main() -> None:
         )
         st.caption(
             f"矩陣使用目前篩選後的 {frequency} 資料與 pairwise dropna；"
-            "沒有套用 Tagname 臨界值，也不標示超限點。"
+            "沒有套用 Tagname 臨界值，也不標示超限點。COP 是 BMS 原始點位，"
+            "未以製冷量／主機功率重算，零值、負值與極端值依目前規則保留。"
         )
 
     _DISABLED_OTHER_UI = r"""

@@ -12,7 +12,9 @@ input:
   quality_report: analysis_quality.json
 
 variables:
-  primary: [elec_kw, thermal_kw, flow, chst, chrt, cwst, cwrt, h_p, l_p, oa_t]
+  primary: [elec_kw, thermal_kw, cop, flow, chst, chrt, chw_delta_t, cwst, cwrt, cw_delta_t, h_p, l_p, refrigerant_compression_ratio, refrigerant_pressure_delta, cond_sat_t, evap_sat_t, refrigerant_lift, load_ratio, oa_t]
+  # 目前所有已保存量測都可進 Dashboard 分析；保留此鍵供未來真正的趨勢專用欄位使用。
+  timeseries_extra: []
   # 中文說明、單位及 threshold 依 tagname 說明_v3.xlsx；只畫線，不篩資料。
   metadata:
     elec_kw:
@@ -32,6 +34,12 @@ variables:
     flow: {source_item: Flow, label: 冰水流量, unit: m³/Hr, category: 冰水側量測}
     chst: {source_item: CHST, label: 冰水出水溫度（蒸發器 → CRAH）, unit: °C, category: 冰水側量測}
     chrt: {source_item: CHRT, label: 冰水回水溫度（CRAH → 蒸發器）, unit: °C, category: 冰水側量測}
+    chw_delta_t:
+      source_item: CHRT - CHST
+      label: 冰水溫差
+      unit: °C
+      category: 冰水側衍生特徵
+      reference_note: 由同一機台、同一分鐘的 CHRT - CHST 計算；任一來源缺值時保留缺值。
     cwst:
       source_item: CWST
       label: 冷卻水出水溫度（冷凝器 → 冷卻水塔）
@@ -46,32 +54,86 @@ variables:
       category: 冷卻水側量測
       reference: 32 °C
       threshold: {value: 32.0, kind: upper, unit: °C, source_text: 32˚C}
+    cw_delta_t:
+      source_item: CWST - CWRT
+      label: 冷卻水溫差
+      unit: °C
+      category: 冷卻水側衍生特徵
+      reference_note: 由同一機台、同一分鐘的 CWST - CWRT 計算；任一來源缺值時保留缺值。
     h_p:
       source_item: H_P
       label: 冷媒高壓壓力
-      unit: kg/m³
+      unit: kg/cm²
       category: 主機電氣／冷媒量測
       reference: 7.8–9.8 kg/cm²
       threshold: {value: 9.8, kind: upper, unit: kg/cm², source_text: 7.8~9.8kg/cm²}
-      reference_note: 來源區間代表浮動上限；依使用者指定暫時固定 9.8。單位欄與 threshold 單位仍不一致，只畫線、不篩資料。
+      reference_note: 臨界值語意為「觀測最大值應落入 7.8–9.8 之區間」，非逐點操作上下限（使用者 2026-08-20 更正）。單位由 kg/m³ 更正為 kg/cm² 錶壓，依據為感測器交叉驗證——以 R134a 飽和曲線由 C_T 反推壓力，與 H_P 實測中位差 −0.003、MAE 0.014 kg/cm²、相關 0.9996。區間對應冷凝飽和溫度 34.1–41.6 °C；CH4 實測最大 9.10、CH5 8.70，兩台皆落在區間內。程式目前仍只以 value 9.8 畫單一虛線，區間繪製與最大值判定尚未實作。
     l_p:
       source_item: L_P
       label: 冷媒低壓壓力
-      unit: kg/m³
+      unit: kg/cm²
       category: 主機電氣／冷媒量測
       reference: 1.7–2.7 kg/cm²
       threshold: {value: 2.7, kind: upper, unit: kg/cm², source_text: 1.7~2.7kg/cm²}
-      reference_note: 來源區間代表浮動上限；依使用者指定暫時固定 2.7。單位欄與 threshold 單位仍不一致，只畫線、不篩資料。
+      reference_note: 臨界值語意為「觀測最大值應落入 1.7–2.7 之區間」，非逐點操作上下限（使用者 2026-08-20 更正）。單位由 kg/m³ 更正為 kg/cm² 錶壓，依據為感測器交叉驗證——以 R134a 飽和曲線由 E_T 反推壓力，與 L_P 實測中位差 −0.001、MAE 0.008 kg/cm²、相關 0.9791。區間對應蒸發飽和溫度 −2.5 至 6.3 °C，即約 7 °C 冰水出水的設計點；本機實際運轉於 12.7 °C 蒸發飽和溫度（冰水出水 14.1 °C），故實測最大 4.50（CH4）與 3.80（CH5）高於區間，屬運轉點與設計點不同，不是資料異常，也不作清洗或告警依據。程式目前仍只以 value 2.7 畫單一虛線。
+    refrigerant_compression_ratio:
+      source_item: H_P / L_P
+      label: 冷媒壓縮比
+      unit: "#"
+      category: 冷媒側衍生特徵
+      reference_note: 由同一機台、同一分鐘的 H_P / L_P 計算；L_P 為 0 或任一來源缺值時保留缺值。用於檢視不同負載下與功率、COP 的關係；「壓縮比愈高、耗功愈高、COP 愈差」保留為待驗證假設，不作清洗門檻或因果結論。
+    refrigerant_pressure_delta:
+      source_item: H_P - L_P
+      label: 冷媒高低壓差
+      unit: kg/m³
+      category: 冷媒側衍生特徵
+      reference_note: 由同一機台、同一分鐘的 H_P - L_P 計算；沿用來源點位單位，不使用 threshold 單位換算。「壓差愈大、主機功率愈高」保留為待驗證假設，不作清洗門檻或因果結論。
+    cond_sat_t:
+      source_item: C_T
+      label: 冷媒冷凝飽和溫度
+      unit: °C
+      category: 冷媒側量測
+    evap_sat_t:
+      source_item: E_T
+      label: 冷媒蒸發飽和溫度
+      unit: °C
+      category: 冷媒側量測
+    refrigerant_lift:
+      source_item: C_T - E_T
+      label: 冷媒飽和溫度 Lift
+      unit: °C
+      category: 冷媒側衍生特徵
+      reference_note: 由同一機台、同一分鐘的 C_T - E_T 計算；任一來源缺值時保留缺值，不補值、不設值域門檻。
+    load_ratio:
+      source_item: kW / 118 kW
+      label: 主機負載率（118 kW 基準）
+      unit: "#"
+      category: 主機電氣衍生特徵
+      reference_note: 依使用者指定以 elec_kw / 118 計算；1.0 代表 100%，118 kW 只作固定分母，不作清洗門檻。
     oa_t: {source_item: OA_T, label: 外氣溫度, unit: °C, category: 外部環境}
+    cop:
+      source_item: RF_<machine>_COP
+      label: 冰水主機 COP（BMS 原始點位）
+      unit: "#"
+      category: 主機效率量測
+      reference_note: 不假設來源公式，不以 thermal_kw / elec_kw 重算；原始值可進資料檢視、OLS 與相關矩陣，零值、負值及極端值不另行排除。
 
 preparation:
   # 型別溢位／哨兵的結構防線，不是物理合理值域。
   sentinel_abs_limit: 1.0e12
+  derived_features:
+    chw_delta_t: {operation: subtract, left: chrt, right: chst}
+    cw_delta_t: {operation: subtract, left: cwst, right: cwrt}
+    load_ratio: {operation: divide_constant, left: elec_kw, constant: 118.0}
+    refrigerant_compression_ratio: {operation: divide, left: h_p, right: l_p}
+    refrigerant_pressure_delta: {operation: subtract, left: h_p, right: l_p}
+    refrigerant_lift: {operation: subtract, left: cond_sat_t, right: evap_sat_t}
   consistency:
     chw_dt:   {left: chrt, right: chst}
     cw_dt:    {left: cwst, right: cwrt}
     pressure: {left: h_p, right: l_p}
     lift:     {left: cwrt, right: chst}
+    refrigerant_temperature_lift: {left: cond_sat_t, right: evap_sat_t}
 
 resample:
   primary: 15min
@@ -135,6 +197,47 @@ target_analysis:
   possible_thermal_measurements: [flow, chst, chrt]
   reference_limits_mode: plot_only
 
+model_validation:
+  # Dashboard 不顯示「驗證問題」；直接選擇分析目標。
+  targets: [elec_kw, cop]
+  load_control: thermal_kw
+  default_predictors: [cwrt, chst, flow, oa_t, refrigerant_lift]
+  controllable_features: [chst, flow, cwrt]
+  # elec_kw / load_ratio 是確定性關係；COP 來源未知時也不拿功率欄反推 COP。
+  leakage_exclusions:
+    elec_kw: [load_ratio, cop]
+    cop: [elec_kw, load_ratio]
+  # 三欄同放會形成精確線性恆等式；允許使用其中兩個，不允許三個全選。
+  exact_identity_groups:
+    冰水溫差家族: {variables: [chrt, chst, chw_delta_t], max_selected: 2}
+    冷卻水溫差家族: {variables: [cwst, cwrt, cw_delta_t], max_selected: 2}
+    冷媒壓差家族: {variables: [h_p, l_p, refrigerant_pressure_delta], max_selected: 2}
+    冷媒溫度Lift家族: {variables: [cond_sat_t, evap_sat_t, refrigerant_lift], max_selected: 2}
+  # 每台機台依 timestamp 排序；兩種模型使用完全相同的三段資料。
+  train_fraction: 0.6
+  validation_fraction: 0.2
+  test_fraction: 0.2
+  minimum_rows_per_split: 30
+  confidence: 0.95
+  hac_hours_options: [4, 12, 24]
+  default_hac_hours: 24
+  support_relative_band: 0.05
+  permutation_repeats: 5
+  permutation_max_rows: 5000
+  random_state: 0
+  xgboost:
+    n_estimators: 800
+    learning_rate: 0.03
+    max_depth: 4
+    min_child_weight: 5
+    subsample: 0.8
+    colsample_bytree: 0.8
+    reg_lambda: 1.0
+    eval_metric: rmse
+    early_stopping_rounds: 40
+    random_state: 0
+    n_jobs: 4
+
 thresholds:
   mode: plot_only
   line_color: "#DC2626"
@@ -151,9 +254,111 @@ verdict:
   sign_eps: 0.05
 
 dashboard:
-  # 現階段 UI 只顯示單變數 OLS 與相關矩陣；其他分析後端保留但不建立分頁。
-  visible_analysis: [ols, correlation_matrix]
+  # 模型驗證另用時間切分比較 MLR 與 XGBoost，不影響既有單變數 OLS。
+  visible_analysis: [timestamp_query, duckdb_view, ols, correlation_matrix, model_validation]
   default_frequency: 15min
+  timeseries_default_variables: [elec_kw, cop, cwrt]
+  timeseries_max_variables: 6
+  # 只限制瀏覽器繪圖資料量；完整 Timestamp 表、OLS 與相關矩陣不使用此抽樣。
+  timeseries_max_points: 20000
+  query_default_columns: [cop, thermal_kw, flow, chrt, chst, chw_delta_t, cwrt, cwst, cw_delta_t, h_p, l_p, refrigerant_compression_ratio, refrigerant_pressure_delta, cond_sat_t, evap_sat_t, refrigerant_lift, elec_kw, load_ratio, oa_t]
   scatter_max_points: 10000
   full_table_page_sizes: [100, 500, 1000, 5000]
   full_table_default_page_size: 500
+
+# 文件「資料分析後，整理出下列三個結論.docx」的理論方向表。
+# up=↑　down=↓　optimum=∩（存在最佳區間，線性模型無法表達）　ambiguous=±
+# conditional: 原表標「*」，只在相同冷量或相同負載條件下成立。
+# 只用於比對估計符號，不參與清洗、篩選或模型估計。
+theory_directions:
+  elec_kw:
+    thermal_kw: {direction: up}
+    load_ratio: {direction: up}
+    flow: {direction: ambiguous}
+    chrt: {direction: up}
+    chst: {direction: down}
+    chw_delta_t: {direction: up, conditional: true}
+    cwrt: {direction: up}
+    cwst: {direction: up}
+    cw_delta_t: {direction: ambiguous}
+    h_p: {direction: up}
+    l_p: {direction: down, conditional: true}
+    refrigerant_pressure_delta: {direction: up}
+    refrigerant_compression_ratio: {direction: up}
+    cond_sat_t: {direction: up}
+    evap_sat_t: {direction: down, conditional: true}
+    refrigerant_lift: {direction: up}
+    oa_t: {direction: up}
+    cop: {direction: down, conditional: true}
+  cop:
+    thermal_kw: {direction: optimum}
+    load_ratio: {direction: optimum}
+    flow: {direction: ambiguous}
+    chrt: {direction: ambiguous}
+    chst: {direction: up}
+    chw_delta_t: {direction: ambiguous}
+    cwrt: {direction: down}
+    cwst: {direction: down}
+    cw_delta_t: {direction: ambiguous}
+    h_p: {direction: down}
+    l_p: {direction: up, conditional: true}
+    refrigerant_pressure_delta: {direction: down}
+    refrigerant_compression_ratio: {direction: down}
+    cond_sat_t: {direction: down}
+    evap_sat_t: {direction: up, conditional: true}
+    refrigerant_lift: {direction: down}
+    oa_t: {direction: down}
+    elec_kw: {direction: down, conditional: true}
+
+# 後台穩健性檢驗。Dashboard 只顯示係數、趨勢與參數建議三塊；
+# 本節結果不直接呈現，只用來決定哪個參數可出現在建議卡以及信心標籤。
+robustness:
+  load_control: thermal_kw
+  candidate_pool: [cwrt, chst, flow, oa_t, cond_sat_t, refrigerant_lift, refrigerant_pressure_delta]
+  # 各變數的下游（運轉結果）欄位。估計該變數效果時不得作為控制變數，
+  # 否則會把它的作用路徑堵住。這是本專案最關鍵的建模決定，故明列於設定。
+  downstream:
+    oa_t: [cwrt, cwst, cw_delta_t, cond_sat_t, h_p, refrigerant_lift, refrigerant_pressure_delta, refrigerant_compression_ratio]
+    cwrt: [cwst, cw_delta_t, cond_sat_t, h_p, refrigerant_lift, refrigerant_pressure_delta, refrigerant_compression_ratio]
+    chst: [chrt, chw_delta_t, evap_sat_t, l_p, refrigerant_lift, refrigerant_pressure_delta, refrigerant_compression_ratio]
+    flow: [chrt, chw_delta_t]
+    cond_sat_t: [h_p, refrigerant_lift, refrigerant_pressure_delta, refrigerant_compression_ratio]
+    evap_sat_t: [l_p, refrigerant_lift, refrigerant_pressure_delta, refrigerant_compression_ratio]
+    h_p: [refrigerant_pressure_delta, refrigerant_compression_ratio]
+    l_p: [refrigerant_pressure_delta, refrigerant_compression_ratio]
+    refrigerant_lift: [refrigerant_pressure_delta, refrigerant_compression_ratio]
+  spec_curve:
+    max_controls: 3
+    frequencies: [1h, 6h]
+    season_options: [false, true]
+    season_harmonics: 2
+    minimum_rows: 300
+  rolling:
+    window_days: 60
+    step_days: 7
+    minimum_rows: 200
+  thresholds:
+    spec_high: 0.90
+    spec_medium: 0.60
+    rolling_high: 0.90
+    rolling_medium: 0.60
+    # P1–P99 幅度除以中位數絕對值；不足者視為「資料期間未曾調整」，不給建議。
+    # 0.05 用來分開「設定值固定不動」與「有實際操作變動」：本資料 chst 為 0.032
+    # （14 °C 上下 0.45 °C，僅約 4 個感測器刻度），flow 為 0.076，cwrt 為 0.479。
+    minimum_relative_variation: 0.05
+  hac_hours: 24
+  confidence: 0.95
+  # 只有這裡列出的參數可以出現在建議卡；其餘一律不給建議。
+  suggestions:
+    cwrt:
+      label: 降低冷卻水回水溫度
+      hint: 冷卻塔設定
+      step: -1.0
+    flow:
+      label: 降低冰水流量
+      hint: 泵浦設定
+      step: -5.0
+    chst:
+      label: 提高冰水出水溫度
+      hint: 主機設定
+      step: 1.0

@@ -60,7 +60,7 @@ def strength_label(r: float, cfg: dict) -> str:
 
 
 def pair_table(res: CorrResult, cfg: dict) -> pd.DataFrame:
-    """45 個配對的長表。方向以 Spearman 判定(對量化與離群值穩健)。"""
+    """所有無序配對的長表。方向以 Spearman 判定(對量化與離群值穩健)。"""
     neg = float(cfg["verdict"]["negligible_abs"])
     rows = []
     for x, y in combinations(res.variables, 2):
