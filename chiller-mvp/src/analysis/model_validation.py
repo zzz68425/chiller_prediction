@@ -214,6 +214,81 @@ def _split_group(
     return train, validation, test
 
 
+def _rolling_segments(
+    work: pd.DataFrame,
+    cfg: dict,
+) -> list[tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
+    """依日曆窗切出多個依時間排列的測試段，每段各自訓練。
+
+    測試段之前保留一段驗證期供 XGBoost early stopping；訓練期預設用測試期
+    之前的全部資料。資料不足的段直接跳過而不中止，機台輪替造成的停機期
+    因此不會讓整台機台失去驗證。
+    """
+    settings = _settings(cfg)
+    rolling = settings["rolling"]
+    segment = pd.to_timedelta(int(rolling["segment_days"]), unit="D")
+    validation_span = pd.to_timedelta(int(rolling["validation_days"]), unit="D")
+    minimum_train = int(rolling["minimum_train_rows"])
+    minimum_test = int(rolling["minimum_test_rows"])
+    window = rolling["training_window"]
+
+    ordered = work.sort_index(kind="stable")
+    start = ordered.index.min()
+    end = ordered.index.max() + pd.to_timedelta(1, unit="s")
+    count = int(rolling["n_segments"])
+
+    segments: list[tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame]] = []
+    for position in range(count):
+        test_start = end - segment * (count - position)
+        test_stop = test_start + segment
+        validation_start = test_start - validation_span
+        if validation_start <= start:
+            continue
+        train_stop = validation_start
+        if str(window) == "cumulative":
+            train_start = start
+        else:
+            train_start = train_stop - pd.to_timedelta(int(window), unit="D")
+        train = ordered.loc[(ordered.index >= train_start) & (ordered.index < train_stop)]
+        validation = ordered.loc[
+            (ordered.index >= validation_start) & (ordered.index < test_start)
+        ]
+        test = ordered.loc[(ordered.index >= test_start) & (ordered.index < test_stop)]
+        if len(train) < minimum_train or len(test) < minimum_test or validation.empty:
+            continue
+        segments.append((f"S{position + 1}", train, validation, test))
+    return segments
+
+
+def chronological_segments(
+    work: pd.DataFrame,
+    cfg: dict,
+) -> tuple[list[tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame]], str]:
+    """回傳切分結果與實際採用的模式；滾動段數不足時退回單次切分。"""
+    settings = _settings(cfg)
+    mode = str(settings.get("validation_mode", "single"))
+    if mode == "rolling":
+        segments = _rolling_segments(work, cfg)
+        minimum = int(settings["rolling"]["minimum_segments"])
+        if len(segments) >= minimum:
+            return segments, "rolling"
+    train, validation, test = _split_group(work, cfg)
+    return [("single", train, validation, test)], "single"
+
+
+def _extrapolation_share(train_x: pd.DataFrame, test_x: pd.DataFrame) -> float:
+    """測試列中至少有一個特徵落在訓練範圍之外的比例。
+
+    樹模型無法外插，這個比例過高時 MLR 與 XGBoost 的測試指標不可直接比較。
+    """
+    if test_x.empty or train_x.empty:
+        return np.nan
+    low = train_x.min()
+    high = train_x.max()
+    outside = (test_x < low).any(axis=1) | (test_x > high).any(axis=1)
+    return float(outside.mean())
+
+
 def _hac_maxlags(frequency: str, hours: float, n_rows: int) -> int:
     if hours <= 0:
         raise ValueError("HAC 時間窗必須大於 0")
@@ -226,6 +301,7 @@ def _hac_maxlags(frequency: str, hours: float, n_rows: int) -> int:
 
 def _metric_row(
     machine: str,
+    segment: str,
     model: str,
     split: str,
     actual: np.ndarray,
@@ -234,6 +310,7 @@ def _metric_row(
     residual = actual - predicted
     return {
         "machine": machine,
+        "segment": segment,
         "model": model,
         "split": split,
         "n": len(actual),
@@ -269,36 +346,73 @@ def _formula(
     return expression
 
 
-def _comparison_rows(metrics: pd.DataFrame) -> pd.DataFrame:
+def _comparison_rows(
+    metrics: pd.DataFrame,
+    splits: pd.DataFrame,
+    cfg: dict,
+) -> pd.DataFrame:
+    """跨所有測試段彙總 MLR 與 XGBoost 的比較。
+
+    外插比例過高的段，樹模型必然吃虧，因此判讀先看這個比例再看指標。
+    """
+    warn_share = float(_settings(cfg).get("extrapolation_warn_share", 0.20))
+    outside = (
+        splits.set_index(["machine", "segment"])["extrapolation_share"]
+        if not splits.empty and "extrapolation_share" in splits.columns
+        else pd.Series(dtype=float)
+    )
     rows: list[dict[str, object]] = []
     test = metrics[metrics["split"].eq("test")]
     for machine, group in test.groupby("machine", sort=True):
-        by_model = group.set_index("model")
-        if not {"MLR", "XGBoost"}.issubset(by_model.index):
-            continue
-        mlr_rmse = float(by_model.loc["MLR", "rmse"])
-        xgb_rmse = float(by_model.loc["XGBoost", "rmse"])
-        improvement = (
-            (mlr_rmse - xgb_rmse) / mlr_rmse if mlr_rmse > 0 else np.nan
+        wide = group.pivot_table(
+            index="segment", columns="model", values=["rmse", "r_squared"]
         )
-        mlr_r2 = float(by_model.loc["MLR", "r_squared"])
-        xgb_r2 = float(by_model.loc["XGBoost", "r_squared"])
-        if np.isfinite(mlr_r2) and np.isfinite(xgb_r2) and max(mlr_r2, xgb_r2) < 0:
-            interpretation = "兩種模型皆無法通過時間外驗證"
-        elif np.isfinite(improvement) and improvement >= 0.05:
-            interpretation = "XGBoost 明顯較好，線性模型存在非線性缺口"
-        elif np.isfinite(improvement) and improvement <= -0.05:
-            interpretation = "MLR 較好；XGBoost 沒有帶來時間外改善"
+        if ("rmse", "MLR") not in wide.columns or ("rmse", "XGBoost") not in wide.columns:
+            continue
+        mlr_rmse = wide[("rmse", "MLR")]
+        xgb_rmse = wide[("rmse", "XGBoost")]
+        improvement = (mlr_rmse - xgb_rmse).divide(mlr_rmse.where(mlr_rmse > 0))
+        shares = pd.Series(
+            [
+                float(outside.get((str(machine), segment), np.nan))
+                for segment in wide.index
+            ],
+            index=wide.index,
+        )
+        comparable = shares <= warn_share
+        mean_improvement = float(improvement.mean())
+        mlr_r2 = wide[("r_squared", "MLR")]
+        xgb_r2 = wide[("r_squared", "XGBoost")]
+
+        if comparable.sum() == 0:
+            interpretation = (
+                f"每一段都有超過 {warn_share:.0%} 的測試樣本落在訓練範圍外，"
+                "兩種模型的比較不成立"
+            )
         else:
-            interpretation = "兩者接近，優先使用較容易說明的 MLR"
+            usable = improvement[comparable]
+            usable_mean = float(usable.mean())
+            if np.isfinite(mlr_r2.max()) and max(float(mlr_r2.max()), float(xgb_r2.max())) < 0:
+                interpretation = "兩種模型在所有段皆無法通過時間外驗證"
+            elif usable_mean >= 0.05:
+                interpretation = "XGBoost 明顯較好，線性模型存在非線性缺口"
+            elif usable_mean <= -0.05:
+                interpretation = "MLR 較好；XGBoost 沒有帶來時間外改善"
+            else:
+                interpretation = "兩者接近，優先使用較容易說明的 MLR"
         rows.append(
             {
                 "machine": str(machine),
-                "mlr_test_rmse": mlr_rmse,
-                "xgb_test_rmse": xgb_rmse,
-                "xgb_rmse_improvement": improvement,
-                "mlr_test_r_squared": mlr_r2,
-                "xgb_test_r_squared": xgb_r2,
+                "n_segments": int(len(wide)),
+                "n_comparable_segments": int(comparable.sum()),
+                "mean_extrapolation_share": float(shares.mean()),
+                "mlr_test_rmse": float(mlr_rmse.mean()),
+                "xgb_test_rmse": float(xgb_rmse.mean()),
+                "xgb_rmse_improvement": mean_improvement,
+                "xgb_better_segments": int((improvement > 0).sum()),
+                "mlr_test_r_squared": float(mlr_r2.mean()),
+                "xgb_test_r_squared": float(xgb_r2.mean()),
+                "mlr_positive_r_squared_segments": int((mlr_r2 > 0).sum()),
                 "interpretation": interpretation,
             }
         )
@@ -399,177 +513,219 @@ def fit_model_validation(
     split_rows: list[dict[str, object]] = []
     bundles: dict[str, MachineModelBundle] = {}
 
+    requested_mode = str(settings.get("validation_mode", "single"))
     original_counts = frame.groupby(MACHINE_COL, observed=True).size().to_dict()
     for machine, machine_source in source.groupby(
         MACHINE_COL, observed=True, sort=True
     ):
         machine_name = str(machine)
         try:
-            train, validation, test = _split_group(machine_source, cfg)
+            machine_segments, applied_mode = chronological_segments(machine_source, cfg)
         except ValueError as error:
             warnings.append(f"{machine_name}: {error}")
             continue
-
-        train_x = train[features].astype(float)
-        validation_x = validation[features].astype(float)
-        test_x = test[features].astype(float)
-        train_y = train[target].astype(float)
-        validation_y = validation[target].astype(float)
-        test_y = test[target].astype(float)
-        if train_y.nunique() < 2:
-            warnings.append(f"{machine_name}: 訓練期目標沒有變異，未建立模型")
-            continue
-        constant_features = [name for name in features if train_x[name].nunique() < 2]
-        if constant_features:
+        if applied_mode != requested_mode:
             warnings.append(
-                f"{machine_name}: 訓練期特徵沒有變異 {constant_features}，未建立模型"
+                f"{machine_name}: 期間不足以切出足夠的滾動段，已退回單次切分"
             )
-            continue
+        elif applied_mode == "rolling":
+            requested_segments = int(settings["rolling"]["n_segments"])
+            missing = requested_segments - len(machine_segments)
+            if missing > 0:
+                # 兩台機台輪替運轉時，停機那幾段本來就沒有資料；標明段數，
+                # 避免「8 段變 5 段」被誤讀成資料遺失。
+                warnings.append(
+                    f"{machine_name}: {requested_segments} 段中有 {missing} 段"
+                    "資料不足（多為機台停機期），實際驗證 "
+                    f"{len(machine_segments)} 段"
+                )
 
-        maxlags = _hac_maxlags(frequency, float(hac_hours), len(train))
-        train_design = sm.add_constant(train_x, has_constant="add")
-        linear_fit = sm.OLS(train_y, train_design).fit(
-            cov_type="HAC",
-            cov_kwds={"maxlags": maxlags, "use_correction": True},
-        )
-        intervals = linear_fit.conf_int(
-            alpha=1.0 - float(settings["confidence"])
-        )
-        collinearity = collinearity_diagnostics(train_x, features, cfg)
-        vif = collinearity.table.set_index("variable")
-        if collinearity.rank < len(features):
-            warnings.append(
-                f"{machine_name}: 設計矩陣 rank {collinearity.rank}/{len(features)}，"
-                "係數不可唯一辨識"
-            )
-        high_vif = vif[vif["display_high"]].index.tolist()
-        if high_vif:
-            warnings.append(
-                f"{machine_name}: 高 VIF {high_vif}；模型保留結果但不作單一係數結論"
-            )
-
-        target_scale = float(train_y.std(ddof=0))
-        raw_coefficients = {
-            feature: float(linear_fit.params[feature]) for feature in features
-        }
-        for feature in features:
-            feature_scale = float(train_x[feature].std(ddof=0))
-            scale_ratio = feature_scale / target_scale if target_scale > 0 else np.nan
-            lower, upper = intervals.loc[feature]
-            coefficient_rows.append(
-                {
-                    "machine": machine_name,
-                    "target": target,
-                    "feature": feature,
-                    "role": "load_control" if feature == load_control else "predictor",
-                    "raw_coefficient": float(linear_fit.params[feature]),
-                    "standardized_coefficient": float(
-                        linear_fit.params[feature] * scale_ratio
-                    ),
-                    "hac_standard_error": float(linear_fit.bse[feature]),
-                    "hac_ci_low": float(lower),
-                    "hac_ci_high": float(upper),
-                    "standardized_ci_low": float(lower * scale_ratio),
-                    "standardized_ci_high": float(upper * scale_ratio),
-                    "hac_pvalue": float(linear_fit.pvalues[feature]),
-                    "ci_crosses_zero": bool(lower <= 0 <= upper),
-                    "vif": float(vif.loc[feature, "vif"]),
-                    "vif_high": bool(vif.loc[feature, "display_high"]),
-                    "n_train": len(train),
-                    "hac_maxlags": maxlags,
-                }
-            )
-
-        intercept = float(linear_fit.params["const"])
-        formula_rows.append(
-            {
-                "machine": machine_name,
-                "target": target,
-                "formula": _formula(target, intercept, raw_coefficients, cfg),
-                "n_train": len(train),
-                "r_squared_train": float(linear_fit.rsquared),
-                "adjusted_r_squared_train": float(linear_fit.rsquared_adj),
-                "condition_number": float(collinearity.condition_number),
-                "rank": int(collinearity.rank),
-                "feature_count": len(features),
-            }
-        )
-
-        xgb_model = _fit_xgboost(
-            train_x, train_y, validation_x, validation_y, cfg
-        )
-        for split_name, split_frame, split_x, split_y in (
-            ("validation", validation, validation_x, validation_y),
-            ("test", test, test_x, test_y),
+        for position, (segment_label, train, validation, test) in enumerate(
+            machine_segments
         ):
-            linear_design = sm.add_constant(split_x, has_constant="add")
-            linear_prediction = np.asarray(linear_fit.predict(linear_design), dtype=float)
-            xgb_prediction = np.asarray(xgb_model.predict(split_x), dtype=float)
-            actual = split_y.to_numpy(float)
-            metric_rows.append(
-                _metric_row(
-                    machine_name, "MLR", split_name, actual, linear_prediction
+            is_last = position == len(machine_segments) - 1
+            train_x = train[features].astype(float)
+            validation_x = validation[features].astype(float)
+            test_x = test[features].astype(float)
+            train_y = train[target].astype(float)
+            validation_y = validation[target].astype(float)
+            test_y = test[target].astype(float)
+            if train_y.nunique() < 2:
+                warnings.append(f"{machine_name}: 訓練期目標沒有變異，未建立模型")
+                continue
+            constant_features = [name for name in features if train_x[name].nunique() < 2]
+            if constant_features:
+                warnings.append(
+                    f"{machine_name}: 訓練期特徵沒有變異 {constant_features}，未建立模型"
                 )
+                continue
+
+            maxlags = _hac_maxlags(frequency, float(hac_hours), len(train))
+            train_design = sm.add_constant(train_x, has_constant="add")
+            linear_fit = sm.OLS(train_y, train_design).fit(
+                cov_type="HAC",
+                cov_kwds={"maxlags": maxlags, "use_correction": True},
             )
-            metric_rows.append(
-                _metric_row(
-                    machine_name, "XGBoost", split_name, actual, xgb_prediction
+            intervals = linear_fit.conf_int(
+                alpha=1.0 - float(settings["confidence"])
+            )
+            collinearity = collinearity_diagnostics(train_x, features, cfg)
+            vif = collinearity.table.set_index("variable")
+            if collinearity.rank < len(features):
+                warnings.append(
+                    f"{machine_name}: 設計矩陣 rank {collinearity.rank}/{len(features)}，"
+                    "係數不可唯一辨識"
                 )
-            )
-            prediction_frames.append(
-                pd.DataFrame(
+            high_vif = vif[vif["display_high"]].index.tolist()
+            if high_vif:
+                warnings.append(
+                    f"{machine_name}: 高 VIF {high_vif}；模型保留結果但不作單一係數結論"
+                )
+
+            target_scale = float(train_y.std(ddof=0))
+            raw_coefficients = {
+                feature: float(linear_fit.params[feature]) for feature in features
+            }
+            reported_features = features if is_last else []
+            for feature in reported_features:
+                feature_scale = float(train_x[feature].std(ddof=0))
+                scale_ratio = feature_scale / target_scale if target_scale > 0 else np.nan
+                lower, upper = intervals.loc[feature]
+                coefficient_rows.append(
                     {
-                        "timestamp": split_frame.index,
-                        MACHINE_COL: machine_name,
-                        "split": split_name,
-                        "actual": actual,
-                        "mlr_prediction": linear_prediction,
-                        "xgb_prediction": xgb_prediction,
+                        "machine": machine_name,
+                        "target": target,
+                        "feature": feature,
+                        "role": "load_control" if feature == load_control else "predictor",
+                        "raw_coefficient": float(linear_fit.params[feature]),
+                        "standardized_coefficient": float(
+                            linear_fit.params[feature] * scale_ratio
+                        ),
+                        "hac_standard_error": float(linear_fit.bse[feature]),
+                        "hac_ci_low": float(lower),
+                        "hac_ci_high": float(upper),
+                        "standardized_ci_low": float(lower * scale_ratio),
+                        "standardized_ci_high": float(upper * scale_ratio),
+                        "hac_pvalue": float(linear_fit.pvalues[feature]),
+                        "ci_crosses_zero": bool(lower <= 0 <= upper),
+                        "vif": float(vif.loc[feature, "vif"]),
+                        "vif_high": bool(vif.loc[feature, "display_high"]),
+                        "n_train": len(train),
+                        "hac_maxlags": maxlags,
                     }
                 )
-            )
 
-        importance_rows.extend(
-            _importance_rows(machine_name, xgb_model, test_x, test_y, cfg)
-        )
-        split_rows.append(
-            {
-                "machine": machine_name,
-                "source_rows": int(original_counts.get(machine, len(machine_source))),
-                "complete_rows": len(machine_source),
-                "dropped_missing": int(
-                    original_counts.get(machine, len(machine_source)) - len(machine_source)
-                ),
-                "train_rows": len(train),
-                "validation_rows": len(validation),
-                "test_rows": len(test),
-                "train_start": train.index.min(),
-                "train_end": train.index.max(),
-                "validation_start": validation.index.min(),
-                "validation_end": validation.index.max(),
-                "test_start": test.index.min(),
-                "test_end": test.index.max(),
-                "xgb_best_iteration": int(getattr(xgb_model, "best_iteration", -1)),
-            }
-        )
-        bundles[machine_name] = MachineModelBundle(
-            machine=machine_name,
-            target=target,
-            load_control=load_control,
-            features=tuple(features),
-            intercept=intercept,
-            coefficients=raw_coefficients,
-            xgb_model=xgb_model,
-            reference=machine_source[[target, *features]].copy(),
-        )
+            intercept = float(linear_fit.params["const"])
+            if is_last:
+                formula_rows.append(
+                    {
+                        "machine": machine_name,
+                        "target": target,
+                        "formula": _formula(
+                            target, intercept, raw_coefficients, cfg
+                        ),
+                        "n_train": len(train),
+                        "r_squared_train": float(linear_fit.rsquared),
+                        "adjusted_r_squared_train": float(linear_fit.rsquared_adj),
+                        "condition_number": float(collinearity.condition_number),
+                        "rank": int(collinearity.rank),
+                        "feature_count": len(features),
+                    }
+                )
+
+            xgb_model = _fit_xgboost(
+                train_x, train_y, validation_x, validation_y, cfg
+            )
+            for split_name, split_frame, split_x, split_y in (
+                ("validation", validation, validation_x, validation_y),
+                ("test", test, test_x, test_y),
+            ):
+                linear_design = sm.add_constant(split_x, has_constant="add")
+                linear_prediction = np.asarray(linear_fit.predict(linear_design), dtype=float)
+                xgb_prediction = np.asarray(xgb_model.predict(split_x), dtype=float)
+                actual = split_y.to_numpy(float)
+                metric_rows.append(
+                    _metric_row(
+                        machine_name,
+                        segment_label,
+                        "MLR",
+                        split_name,
+                        actual,
+                        linear_prediction,
+                    )
+                )
+                metric_rows.append(
+                    _metric_row(
+                        machine_name,
+                        segment_label,
+                        "XGBoost",
+                        split_name,
+                        actual,
+                        xgb_prediction,
+                    )
+                )
+                prediction_frames.append(
+                    pd.DataFrame(
+                        {
+                            "timestamp": split_frame.index,
+                            MACHINE_COL: machine_name,
+                            "segment": segment_label,
+                            "split": split_name,
+                            "actual": actual,
+                            "mlr_prediction": linear_prediction,
+                            "xgb_prediction": xgb_prediction,
+                        }
+                    )
+                )
+
+            for row in _importance_rows(
+                machine_name, xgb_model, test_x, test_y, cfg
+            ):
+                row["segment"] = segment_label
+                importance_rows.append(row)
+            split_rows.append(
+                {
+                    "machine": machine_name,
+                    "segment": segment_label,
+                    "extrapolation_share": _extrapolation_share(train_x, test_x),
+                    "source_rows": int(original_counts.get(machine, len(machine_source))),
+                    "complete_rows": len(machine_source),
+                    "dropped_missing": int(
+                        original_counts.get(machine, len(machine_source)) - len(machine_source)
+                    ),
+                    "train_rows": len(train),
+                    "validation_rows": len(validation),
+                    "test_rows": len(test),
+                    "train_start": train.index.min(),
+                    "train_end": train.index.max(),
+                    "validation_start": validation.index.min(),
+                    "validation_end": validation.index.max(),
+                    "test_start": test.index.min(),
+                    "test_end": test.index.max(),
+                    "xgb_best_iteration": int(getattr(xgb_model, "best_iteration", -1)),
+                }
+            )
+            if not is_last:
+                continue
+            bundles[machine_name] = MachineModelBundle(
+                machine=machine_name,
+                target=target,
+                load_control=load_control,
+                features=tuple(features),
+                intercept=intercept,
+                coefficients=raw_coefficients,
+                xgb_model=xgb_model,
+                reference=machine_source[[target, *features]].copy(),
+            )
 
     if not bundles:
         detail = "；".join(warnings[-3:]) if warnings else "沒有可用機台"
         raise ValueError(f"沒有成功建立任何模型：{detail}")
 
     metrics = pd.DataFrame(metric_rows).sort_values(
-        ["machine", "split", "model"], kind="stable"
+        ["machine", "segment", "split", "model"], kind="stable"
     ).reset_index(drop=True)
+    splits = pd.DataFrame(split_rows)
     predictions = pd.concat(prediction_frames, ignore_index=True)
     coefficients = pd.DataFrame(coefficient_rows).sort_values(
         ["machine", "role", "standardized_coefficient"],
@@ -577,16 +733,18 @@ def fit_model_validation(
         kind="stable",
     ).reset_index(drop=True)
     importance = pd.DataFrame(importance_rows).sort_values(
-        ["machine", "importance_mean"], ascending=[True, False], kind="stable"
+        ["machine", "segment", "importance_mean"],
+        ascending=[True, True, False],
+        kind="stable",
     ).reset_index(drop=True)
     return ModelValidationResult(
         coefficients=coefficients,
         formulas=pd.DataFrame(formula_rows),
         metrics=metrics,
-        comparisons=_comparison_rows(metrics),
+        comparisons=_comparison_rows(metrics, splits, cfg),
         predictions=predictions,
         importance=importance,
-        splits=pd.DataFrame(split_rows),
+        splits=splits,
         bundles=bundles,
         warnings=tuple(dict.fromkeys(warnings)),
     )

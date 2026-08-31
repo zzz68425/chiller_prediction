@@ -38,11 +38,29 @@ from src.analysis.model_validation import (
     selectable_predictors,
     validate_model_selection,
 )
+from src.analysis.gam_trend import (
+    GamTrendResult,
+    GamTrendSupport,
+    fit_parameter_gam_trend,
+    parameter_gam_support,
+)
+from src.analysis.xgb_trend import (
+    XgbTrendResult,
+    fit_parameter_xgb_trend,
+    parameter_xgb_support,
+)
+from src.analysis.load_ratio_trend import (
+    PowerLoadRatioTrendResult,
+    fit_power_load_ratio_trend,
+    parameter_power_load_ratio_support,
+)
 from src.analysis.regression import RegressionResult, fit_pair_regression
 from src.analysis.robustness import (
     CONFIDENCE_HIGH,
     CONFIDENCE_MEDIUM,
     DashboardBlocks,
+    THEORY_CONFLICT,
+    candidate_pool,
     fit_dashboard_blocks,
 )
 from src.preprocess.common import PROJECT_ROOT, duration_seconds, load_config, resolve
@@ -125,7 +143,7 @@ def cached_dashboard_blocks(
     target: str,
     predictors: tuple[str, ...],
 ) -> DashboardBlocks:
-    """規格曲線需要跑數十個模型，只在設定改變時重算。"""
+    """同製冷量條件模型只在資料範圍或看板設定改變時重算。"""
     cfg = load_config(CONFIG_PATH)
     frame = load_analysis(path, modified_ns)
     selected = filter_period_and_machines(
@@ -133,6 +151,141 @@ def cached_dashboard_blocks(
     )
     return fit_dashboard_blocks(
         selected, target, list(predictors), frequency, machine, cfg
+    )
+
+
+@st.cache_data(show_spinner=False)
+def cached_gam_trend_support(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machine: str,
+    target: str,
+    predictor: str,
+) -> GamTrendSupport:
+    """取得與 GAM complete-case 相同的可選製冷量範圍。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), [machine]
+    )
+    return parameter_gam_support(selected, target, predictor, machine, cfg)
+
+
+@st.cache_data(show_spinner="估計同製冷量 GAM 趨勢…")
+def cached_gam_trend(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machine: str,
+    target: str,
+    predictor: str,
+    fixed_load_kw: float,
+) -> GamTrendResult:
+    """依目前日期、機台、目標、參數及固定負載建立單一 GAM 曲線。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), [machine]
+    )
+    return fit_parameter_gam_trend(
+        selected,
+        target,
+        predictor,
+        machine,
+        fixed_load_kw,
+        cfg,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def cached_xgb_trend_support(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machine: str,
+    target: str,
+    predictor: str,
+) -> GamTrendSupport:
+    """取得 XGBoost complete-case 與時間切分可支撐的製冷量範圍。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), [machine]
+    )
+    return parameter_xgb_support(selected, target, predictor, machine, cfg)
+
+
+@st.cache_resource(show_spinner="訓練並驗證同製冷量 XGBoost 趨勢…")
+def cached_xgb_trend(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machine: str,
+    target: str,
+    predictor: str,
+    fixed_load_kw: float,
+) -> XgbTrendResult:
+    """依目前日期、機台、目標、參數及固定負載建立 XGBoost 曲線。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), [machine]
+    )
+    return fit_parameter_xgb_trend(
+        selected,
+        target,
+        predictor,
+        machine,
+        fixed_load_kw,
+        cfg,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def cached_power_load_ratio_support(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machine: str,
+    target: str,
+) -> GamTrendSupport:
+    """取得電功率負載率公式曲線可支撐的固定製冷量範圍。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), [machine]
+    )
+    return parameter_power_load_ratio_support(selected, target, machine, cfg)
+
+
+@st.cache_data(show_spinner="計算電功率負載率定義曲線…")
+def cached_power_load_ratio_trend(
+    path: str,
+    modified_ns: int,
+    start: str,
+    end_exclusive: str,
+    machine: str,
+    target: str,
+    fixed_load_kw: float,
+) -> PowerLoadRatioTrendResult:
+    """依 kW / 118 定義直接建立曲線，不擬合 GAM／XGBoost。"""
+    cfg = load_config(CONFIG_PATH)
+    frame = load_analysis(path, modified_ns)
+    selected = filter_period_and_machines(
+        frame, pd.Timestamp(start), pd.Timestamp(end_exclusive), [machine]
+    )
+    return fit_power_load_ratio_trend(
+        selected,
+        target,
+        machine,
+        fixed_load_kw,
+        cfg,
     )
 
 
@@ -762,43 +915,103 @@ def _query_column_display(cfg: dict, column: str) -> str:
     return labels.get(column, _variable_display(cfg, column))
 
 
-def _panel_coefficient_chart(table: pd.DataFrame) -> alt.Chart:
-    """① 係數：標準化 β 橫條，向右代表使目標上升。"""
+def _per_unit_text(value: float, target_unit: str, unit: str) -> str:
+    """把每單位係數寫成帶單位的標籤，例如 ``+2.774 kW/°C``。"""
+    if not np.isfinite(value):
+        return ""
+    if not unit:
+        return f"{value:+.4g} {target_unit}"
+    denominator = f"({unit})" if "/" in unit else unit
+    return f"{value:+.4g} {target_unit}/{denominator}"
+
+
+def _panel_coefficient_chart(
+    table: pd.DataFrame, target_label: str, target_unit: str
+) -> alt.LayerChart:
+    """① 係數：原始單位的每單位影響，全部畫在同一張圖。
+
+    各參數的單位不同，因此單位寫在數值標籤裡，長條長度只在同單位之間可比。
+    「不判定」的參數照樣畫長條，但塗成灰色——資料期間沒調整過或方向不穩的
+    數字仍然看得到，只是不該照著調。P5–P95 只放在 tooltip 與展開表，不進圖。
+    """
     data = table.copy()
     data["direction"] = np.where(
-        data["standardized_coefficient"] >= 0, "使功率上升", "使功率下降"
+        data["median_raw"] >= 0, f"使{target_label}上升", f"使{target_label}下降"
     )
-    data.loc[data["role"].eq("load_control"), "direction"] = "負載控制"
+    data.loc[
+        data["verdict"].eq(THEORY_CONFLICT) & ~data["undetermined"], "direction"
+    ] = "與理論相反"
+    data.loc[data["undetermined"], "direction"] = "不判定"
+    data["value_text"] = [
+        _per_unit_text(float(row["median_raw"]), target_unit, str(row["unit"] or ""))
+        for _, row in data.iterrows()
+    ]
     order = (
-        data.assign(size=data["standardized_coefficient"].abs())
+        data.assign(size=data["median_raw"].abs())
         .sort_values("size", ascending=False)["label"]
         .tolist()
     )
-    return (
+    # 數值標籤畫在長條末端，軸留 25% 餘裕才不會被切掉。
+    values = data["median_raw"].replace([np.inf, -np.inf], np.nan).dropna()
+    span = float(values.abs().max()) if not values.empty else 1.0
+    domain = [min(0.0, float(values.min()) * 1.25), max(0.0, span * 1.25)]
+    # 每個參數保留一個固定高度的視覺列；長條本身較窄，避免參數多時黏成一片。
+    row_height_px = 56
+    bar_height_px = 14
+    axis = alt.Y(
+        "label:N",
+        title=None,
+        sort=order,
+        scale=alt.Scale(paddingInner=0.55, paddingOuter=0.25),
+    )
+    tooltip = [
+        alt.Tooltip("label:N", title="變數"),
+        alt.Tooltip("value_text:N", title="每單位影響"),
+        alt.Tooltip("ci_low_raw:Q", title="95% CI 下限", format="+.4g"),
+        alt.Tooltip("ci_high_raw:Q", title="95% CI 上限", format="+.4g"),
+        alt.Tooltip("p5_raw:Q", title="分箱敏感度下限", format="+.4g"),
+        alt.Tooltip("p95_raw:Q", title="分箱敏感度上限", format="+.4g"),
+        alt.Tooltip("median_beta:Q", title="標準化 β（跨單位比較用）", format="+.3f"),
+        alt.Tooltip("n_rows:Q", title="成對有效列", format=","),
+        alt.Tooltip("n_load_bins:Q", title="製冷量分箱數", format="d"),
+        alt.Tooltip("n_specs:Q", title="成功分箱規格數", format="d"),
+        alt.Tooltip("same_sign_share:Q", title="同號率", format=".1%"),
+        alt.Tooltip("verdict:N", title="理論比對"),
+        alt.Tooltip("undetermined_reason:N", title="備註"),
+    ]
+    bars = (
         alt.Chart(data)
-        .mark_bar(height=18)
+        .mark_bar(height=bar_height_px)
         .encode(
-            x=alt.X("standardized_coefficient:Q", title="相對影響大小"),
-            y=alt.Y("label:N", title=None, sort=order),
+            x=alt.X(
+                "median_raw:Q",
+                title=f"參數每 1 單位對{target_label}的影響（{target_unit}）",
+                scale=alt.Scale(domain=domain, nice=False),
+            ),
+            y=axis,
             color=alt.Color(
                 "direction:N",
                 title=None,
                 scale=alt.Scale(
-                    domain=["使功率上升", "使功率下降", "負載控制"],
-                    range=["#4C78A8", "#E45756", "#BAB0AC"],
+                    domain=[
+                        f"使{target_label}上升",
+                        f"使{target_label}下降",
+                        "與理論相反",
+                        "不判定",
+                    ],
+                    range=["#4C78A8", "#E45756", "#F2A104", "#BAB0AC"],
                 ),
+                legend=alt.Legend(orient="bottom", direction="horizontal"),
             ),
-            tooltip=[
-                alt.Tooltip("label:N", title="變數"),
-                alt.Tooltip("raw_coefficient:Q", title="每單位影響", format="+.6g"),
-                alt.Tooltip("unit:N", title="單位"),
-                alt.Tooltip(
-                    "standardized_coefficient:Q", title="相對影響", format="+.3f"
-                ),
-            ],
+            tooltip=tooltip,
         )
-        .properties(height=max(140, 34 * len(data)))
     )
+    labels = (
+        alt.Chart(data)
+        .mark_text(align="left", dx=6, fontSize=11)
+        .encode(x=alt.X("median_raw:Q"), y=axis, text=alt.Text("value_text:N"))
+    )
+    return (bars + labels).properties(height=max(168, row_height_px * len(data)))
 
 
 def _panel_trend_chart(paths: pd.DataFrame) -> alt.Chart:
@@ -822,6 +1035,295 @@ def _panel_trend_chart(paths: pd.DataFrame) -> alt.Chart:
         )
         .properties(height=260)
     )
+
+
+def _gam_trend_chart(result: GamTrendResult, cfg: dict) -> alt.LayerChart:
+    """固定製冷量下的一條 GAM 預測曲線與淡色 95% CI。"""
+    data = result.curve.copy()
+    predictor_label = _display_label_short(cfg, result.predictor)
+    predictor_unit = _unit_of(cfg, result.predictor)
+    target_label = _parameter_target_display(cfg, result.target)
+    target_unit = _unit_of(cfg, result.target)
+    x_title = (
+        f"{predictor_label}（{predictor_unit}）"
+        if predictor_unit
+        else predictor_label
+    )
+    y_title = f"預估{target_label}（{target_unit}）"
+    x = alt.X("parameter_value:Q", title=x_title, scale=alt.Scale(zero=False))
+    tooltip = [
+        alt.Tooltip("parameter_value:Q", title=predictor_label, format=".3f"),
+        alt.Tooltip("predicted:Q", title=f"預估{target_label}", format=".3f"),
+        alt.Tooltip("ci95_low:Q", title="95% CI 下限", format=".3f"),
+        alt.Tooltip("ci95_high:Q", title="95% CI 上限", format=".3f"),
+    ]
+    band = (
+        alt.Chart(data)
+        .mark_area(color="#4C78A8", opacity=0.14)
+        .encode(
+            x=x,
+            y=alt.Y(
+                "ci95_low:Q",
+                title=y_title,
+                scale=alt.Scale(zero=False),
+            ),
+            y2="ci95_high:Q",
+            tooltip=tooltip,
+        )
+    )
+    line = (
+        alt.Chart(data)
+        .mark_line(color="#2F6BFF", strokeWidth=3.2)
+        .encode(
+            x=x,
+            y=alt.Y("predicted:Q", title=y_title, scale=alt.Scale(zero=False)),
+            tooltip=tooltip,
+        )
+    )
+    return (band + line).properties(height=430)
+
+
+def _gam_trend_sentence(result: GamTrendResult, cfg: dict) -> str:
+    """把一條曲線壓成可直接對外使用的一句中文結論。"""
+    return _conditional_trend_sentence(result, cfg, "GAM")
+
+
+def _xgb_trend_chart(result: XgbTrendResult, cfg: dict) -> alt.Chart:
+    """固定製冷量下的一條 XGBoost 功率／衍生 COP 曲線。"""
+    data = result.curve.copy()
+    predictor_label = _display_label_short(cfg, result.predictor)
+    predictor_unit = _unit_of(cfg, result.predictor)
+    target_label = _parameter_target_display(cfg, result.target)
+    target_unit = _unit_of(cfg, result.target)
+    x_title = (
+        f"{predictor_label}（{predictor_unit}）"
+        if predictor_unit
+        else predictor_label
+    )
+    y_title = f"預估{target_label}（{target_unit}）"
+    tooltip = [
+        alt.Tooltip("parameter_value:Q", title=predictor_label, format=".3f"),
+        alt.Tooltip("predicted:Q", title=f"預估{target_label}", format=".3f"),
+    ]
+    if result.target == "cop":
+        tooltip.append(
+            alt.Tooltip("predicted_power:Q", title="預估電功率", format=".3f")
+        )
+    return (
+        alt.Chart(data)
+        .mark_line(color="#E07A1F", strokeWidth=3.2)
+        .encode(
+            x=alt.X(
+                "parameter_value:Q",
+                title=x_title,
+                scale=alt.Scale(zero=False),
+            ),
+            y=alt.Y(
+                "predicted:Q",
+                title=y_title,
+                scale=alt.Scale(zero=False),
+            ),
+            tooltip=tooltip,
+        )
+        .properties(height=430)
+    )
+
+
+def _xgb_trend_sentence(result: XgbTrendResult, cfg: dict) -> str:
+    """把 XGBoost 曲線壓成與 GAM 相同格式的一句中文結論。"""
+    return _conditional_trend_sentence(result, cfg, "XGBoost")
+
+
+def _power_load_ratio_trend_chart(
+    result: PowerLoadRatioTrendResult, cfg: dict
+) -> alt.Chart:
+    """電功率負載率的定義式曲線；紫線用來區別統計模型。"""
+    data = result.curve.copy()
+    data["parameter_percent"] = data["parameter_value"] * 100.0
+    target_label = _parameter_target_display(cfg, result.target)
+    target_unit = _unit_of(cfg, result.target)
+    return (
+        alt.Chart(data)
+        .mark_line(color="#7554A3", strokeWidth=3.2)
+        .encode(
+            x=alt.X(
+                "parameter_value:Q",
+                title="電功率負載率（1.0 = 100%）",
+                scale=alt.Scale(zero=False),
+            ),
+            y=alt.Y(
+                "predicted:Q",
+                title=f"公式換算{target_label}（{target_unit}）",
+                scale=alt.Scale(zero=False),
+            ),
+            tooltip=[
+                alt.Tooltip(
+                    "parameter_value:Q", title="電功率負載率", format=".4f"
+                ),
+                alt.Tooltip(
+                    "parameter_percent:Q", title="電功率負載率 (%)", format=".1f"
+                ),
+                alt.Tooltip(
+                    "predicted:Q", title=f"公式換算{target_label}", format=".3f"
+                ),
+                alt.Tooltip("predicted_power:Q", title="對應 kW", format=".3f"),
+            ],
+        )
+        .properties(height=430)
+    )
+
+
+def _power_load_ratio_trend_sentence(
+    result: PowerLoadRatioTrendResult, cfg: dict
+) -> str:
+    """清楚說明負載率曲線來自公式，而不是模型估計。"""
+    target_label = _parameter_target_display(cfg, result.target)
+    target_unit = _unit_of(cfg, result.target)
+    first = float(result.curve.iloc[0]["predicted"])
+    last = float(result.curve.iloc[-1]["predicted"])
+    return (
+        f"電功率負載率由 {result.predictor_low:.3f} "
+        f"（{result.predictor_low:.1%}）增加至 {result.predictor_high:.3f} "
+        f"（{result.predictor_high:.1%}）時，依定義公式，{target_label}由 "
+        f"{first:,.2f} 變為 {last:,.2f} {target_unit}；"
+        f"方向為「{result.trend}」。"
+    )
+
+
+def _combined_trend_chart(
+    gam_result: GamTrendResult,
+    xgb_result: XgbTrendResult,
+    cfg: dict,
+) -> alt.LayerChart:
+    """同一座標系疊加 GAM、XGBoost，GAM 保留淡色 95% CI。"""
+    predictor_label = _display_label_short(cfg, gam_result.predictor)
+    predictor_unit = _unit_of(cfg, gam_result.predictor)
+    target_label = _parameter_target_display(cfg, gam_result.target)
+    target_unit = _unit_of(cfg, gam_result.target)
+    x_title = (
+        f"{predictor_label}（{predictor_unit}）"
+        if predictor_unit
+        else predictor_label
+    )
+    y_title = f"預估{target_label}（{target_unit}）"
+    x = alt.X("parameter_value:Q", title=x_title, scale=alt.Scale(zero=False))
+
+    gam_band = gam_result.curve.copy()
+    band = (
+        alt.Chart(gam_band)
+        .mark_area(color="#4C78A8", opacity=0.14)
+        .encode(
+            x=x,
+            y=alt.Y(
+                "ci95_low:Q",
+                title=y_title,
+                scale=alt.Scale(zero=False),
+            ),
+            y2="ci95_high:Q",
+            tooltip=[
+                alt.Tooltip(
+                    "parameter_value:Q", title=predictor_label, format=".3f"
+                ),
+                alt.Tooltip("ci95_low:Q", title="GAM CI 下限", format=".3f"),
+                alt.Tooltip("ci95_high:Q", title="GAM CI 上限", format=".3f"),
+            ],
+        )
+    )
+    lines = pd.concat(
+        [
+            gam_result.curve[["parameter_value", "predicted"]].assign(model="GAM"),
+            xgb_result.curve[["parameter_value", "predicted"]].assign(
+                model="XGBoost"
+            ),
+        ],
+        ignore_index=True,
+    )
+    line = (
+        alt.Chart(lines)
+        .mark_line(strokeWidth=3.2)
+        .encode(
+            x=x,
+            y=alt.Y(
+                "predicted:Q",
+                title=y_title,
+                scale=alt.Scale(zero=False),
+            ),
+            color=alt.Color(
+                "model:N",
+                title="模型",
+                scale=alt.Scale(
+                    domain=["GAM", "XGBoost"],
+                    range=["#2F6BFF", "#E07A1F"],
+                ),
+                legend=alt.Legend(orient="bottom", direction="horizontal"),
+            ),
+            tooltip=[
+                alt.Tooltip("model:N", title="模型"),
+                alt.Tooltip(
+                    "parameter_value:Q", title=predictor_label, format=".3f"
+                ),
+                alt.Tooltip(
+                    "predicted:Q", title=f"預估{target_label}", format=".3f"
+                ),
+            ],
+        )
+    )
+    return (band + line).properties(height=430)
+
+
+def _combined_trend_sentence(
+    gam_result: GamTrendResult,
+    xgb_result: XgbTrendResult,
+    cfg: dict,
+) -> str:
+    """用一句話並列兩個模型的方向與端點變化。"""
+    target_label = _parameter_target_display(cfg, gam_result.target)
+    target_unit = _unit_of(cfg, gam_result.target)
+    predictor_label = _display_label_short(cfg, gam_result.predictor)
+    gam_first = float(gam_result.curve.iloc[0]["predicted"])
+    gam_last = float(gam_result.curve.iloc[-1]["predicted"])
+    xgb_first = float(xgb_result.curve.iloc[0]["predicted"])
+    xgb_last = float(xgb_result.curve.iloc[-1]["predicted"])
+    agreement = (
+        "方向判讀一致"
+        if gam_result.trend == xgb_result.trend
+        else "方向判讀不同，請保留兩者差異"
+    )
+    return (
+        f"固定製冷量 {gam_result.fixed_load_kw:,.1f} kW 時，{predictor_label}增加後，"
+        f"GAM 的{target_label}由 {gam_first:,.2f} 變為 {gam_last:,.2f} {target_unit}"
+        f"（{gam_result.trend}）；XGBoost 由 {xgb_first:,.2f} 變為 "
+        f"{xgb_last:,.2f} {target_unit}（{xgb_result.trend}）。兩模型{agreement}。"
+    )
+
+
+def _conditional_trend_sentence(
+    result: GamTrendResult | XgbTrendResult,
+    cfg: dict,
+    model_label: str,
+) -> str:
+    """把一條同製冷量曲線壓成可直接對外使用的一句中文結論。"""
+    predictor_label = _display_label_short(cfg, result.predictor)
+    predictor_unit = _unit_of(cfg, result.predictor)
+    target_label = _parameter_target_display(cfg, result.target)
+    target_unit = _unit_of(cfg, result.target)
+    first = float(result.curve.iloc[0]["predicted"])
+    last = float(result.curve.iloc[-1]["predicted"])
+    movement = "上升" if result.net_change > 0 else "下降" if result.net_change < 0 else "持平"
+    sentence = (
+        f"固定製冷量 {result.fixed_load_kw:,.1f} kW 時，{predictor_label}從 "
+        f"{result.predictor_low:,.2f} 增加到 {result.predictor_high:,.2f} {predictor_unit}，"
+        f"{model_label} 預估{target_label}由 {first:,.2f} {movement}至 {last:,.2f} {target_unit}，"
+        f"曲線判讀為「{result.trend}」。"
+    )
+    if result.trend in {"單調上升", "單調下降"}:
+        sentence += (
+            "觀察範圍的平均斜率約為 "
+            f"{_per_unit_text(result.average_slope, target_unit, predictor_unit)}。"
+        )
+    if np.isfinite(result.turning_point):
+        sentence += f"轉折點約在 {result.turning_point:,.2f} {predictor_unit}。"
+    return sentence
 
 
 def _model_coefficient_chart(
@@ -880,18 +1382,19 @@ def _model_coefficient_chart(
 
 
 def _model_metric_chart(metrics: pd.DataFrame) -> alt.Chart:
-    """只畫未參與訓練的 test RMSE。"""
+    """每個測試段的 test RMSE；未參與訓練的資料才進來。"""
     table = metrics[metrics["split"].eq("test")].copy()
     return (
         alt.Chart(table)
         .mark_bar()
         .encode(
-            x=alt.X("machine:N", title="機台"),
+            x=alt.X("segment:N", title="測試段"),
             xOffset="model:N",
             y=alt.Y("rmse:Q", title="Test RMSE"),
             color=alt.Color("model:N", title="模型"),
             tooltip=[
                 alt.Tooltip("machine:N", title="機台"),
+                alt.Tooltip("segment:N", title="測試段"),
                 alt.Tooltip("model:N", title="模型"),
                 alt.Tooltip("n:Q", title="測試列數", format=","),
                 alt.Tooltip("mae:Q", title="MAE", format=".4f"),
@@ -899,7 +1402,53 @@ def _model_metric_chart(metrics: pd.DataFrame) -> alt.Chart:
                 alt.Tooltip("r_squared:Q", title="R²", format=".4f"),
             ],
         )
-        .properties(height=320)
+        .properties(height=300)
+        .facet(column=alt.Column("machine:N", title="機台"))
+    )
+
+
+def _model_extrapolation_chart(splits: pd.DataFrame, cfg: dict) -> alt.Chart:
+    """每段測試樣本超出訓練範圍的比例；超過門檻的段不可用來比較模型。"""
+    limit = float(cfg["model_validation"].get("extrapolation_warn_share", 0.20))
+    table = splits.copy()
+    table["超出門檻"] = table["extrapolation_share"] > limit
+    # 門檻線與長條共用同一份資料：Altair 無法 facet 各自帶資料的疊層圖。
+    table["extrapolation_limit"] = limit
+    bars = (
+        alt.Chart()
+        .mark_bar()
+        .encode(
+            x=alt.X("segment:N", title="測試段"),
+            y=alt.Y(
+                "extrapolation_share:Q",
+                title="測試樣本超出訓練範圍比例",
+                axis=alt.Axis(format="%"),
+            ),
+            color=alt.Color(
+                "超出門檻:N",
+                title=None,
+                scale=alt.Scale(
+                    domain=[False, True], range=["#54A24B", "#E45756"]
+                ),
+            ),
+            tooltip=[
+                alt.Tooltip("machine:N", title="機台"),
+                alt.Tooltip("segment:N", title="測試段"),
+                alt.Tooltip("extrapolation_share:Q", title="超出比例", format=".1%"),
+                alt.Tooltip("train_rows:Q", title="訓練列數", format=","),
+                alt.Tooltip("test_rows:Q", title="測試列數", format=","),
+            ],
+        )
+    )
+    rule = (
+        alt.Chart()
+        .mark_rule(strokeDash=[6, 4], color="#31333F")
+        .encode(y="extrapolation_limit:Q")
+    )
+    return (
+        alt.layer(bars, rule, data=table)
+        .properties(height=220)
+        .facet(column=alt.Column("machine:N", title="機台"))
     )
 
 
@@ -1219,7 +1768,7 @@ def _render_parameter_panel(
 ) -> None:
     """參數看板：只顯示係數、趨勢與參數建議三塊。
 
-    規格曲線、滾動同號率與理論方向比對都在 ``robustness`` 後台執行，
+    負載分箱敏感度、滾動方向穩定性與理論方向比對都在 ``robustness`` 後台執行，
     這裡只用它們的結論決定建議卡是否出現與信心標籤，不呈現檢驗過程。
     """
     settings = cfg["robustness"]
@@ -1231,14 +1780,15 @@ def _render_parameter_panel(
     )
 
     targets = [str(value) for value in cfg["model_validation"]["targets"]]
-    # 後台檢驗只跑 spec_curve.frequencies；畫面若用其他頻率，兩者就不是同一批資料。
-    panel_frequencies = [str(value) for value in settings["spec_curve"]["frequencies"]]
+    panel_frequencies = [
+        str(value) for value in settings["conditional_effect"]["frequencies"]
+    ]
     controls = st.columns([2, 1, 1, 3, 2])
     with controls[0]:
         target = st.selectbox(
             "分析目標",
             targets,
-            format_func=lambda value: _variable_display(cfg, value),
+            format_func=lambda value: _parameter_target_display(cfg, value),
             key="panel_target",
         )
     with controls[1]:
@@ -1250,11 +1800,8 @@ def _render_parameter_panel(
             key="panel_frequency",
             help="本分頁使用自己的頻率，與側邊欄無關；只開放後台檢驗涵蓋的頻率。",
         )
-    options = [
-        variable
-        for variable in settings["candidate_pool"]
-        if variable != target and variable != load_control
-    ]
+    # 用目標感知的池子；目標恆等式或明確下游欄位不得用來解釋該目標。
+    options = candidate_pool(cfg, target)
     default = [name for name in ("cwrt", "chst", "flow", "oa_t") if name in options]
     with controls[3]:
         predictors = st.multiselect(
@@ -1301,33 +1848,62 @@ def _render_parameter_panel(
         st.error(str(error))
         return
 
-    target_label = _variable_display(cfg, target)
+    target_label = _parameter_target_display(cfg, target)
 
-    st.markdown(f"#### ① 各參數對{_display_label_short(cfg, target)}的影響")
-    st.caption("長條長度代表相對影響大小；向右為使數值上升，向左為使數值下降。")
-    st.altair_chart(
-        _panel_coefficient_chart(blocks.coefficients.table), width="stretch"
+    short_target = target_label
+    st.markdown(f"#### ① 各參數對{short_target}的影響")
+    target_unit = _unit_of(cfg, target)
+    primary_width = float(
+        settings["conditional_effect"]["primary_load_bin_width_kw"]
     )
-    st.code(blocks.coefficients.formula, language=None)
+    sensitivity_widths = [
+        primary_width,
+        *[
+            float(value)
+            for value in settings["conditional_effect"].get(
+                "sensitivity_load_bin_widths_kw", []
+            )
+        ],
+    ]
+    st.caption(
+        f"長條為「參數每變動 1 個單位，{short_target}變動幾 {target_unit}」，"
+        f"每個參數使用獨立模型；{_variable_display(cfg, load_control)}以 "
+        f"{primary_width:g} kW 分箱固定效果及分箱內斜率控制。"
+        f"目前頻率為 {frequency}，增減選單內其他參數不會改變既有參數的數字。"
+        "各參數單位不同（見數值標籤），長條長度只在同單位之間可比；"
+        "要跨單位比大小請看 tooltip 的標準化 β。灰色代表「不判定」——數字仍然顯示，"
+        "但同製冷量內變動不足、95% 信賴區間含 0 或分箱敏感度方向不穩。"
+    )
+    st.altair_chart(
+        _panel_coefficient_chart(blocks.coefficients.table, short_target, target_unit),
+        width="stretch",
+    )
     st.caption(
         f"機台 {blocks.coefficients.machine}｜有效資料 {blocks.coefficients.n_rows:,} 筆"
-        f"｜平均{_display_label_short(cfg, target)} {blocks.coefficients.target_mean:,.2f}"
+        f"｜負載分箱敏感度：{' / '.join(f'{value:g}' for value in sensitivity_widths)} kW"
+        f"｜平均{short_target} {blocks.coefficients.target_mean:,.2f}"
     )
-    with st.expander("每單位影響（原始單位）", expanded=False):
-        table = blocks.coefficients.table.copy()
-        table["role"] = table["role"].replace(
-            {"load_control": "負載控制", "predictor": "分析參數"}
-        )
+    with st.expander("每單位影響與理論比對（原始單位）", expanded=False):
+        detail = blocks.coefficients.table.copy()
+        # Streamlit 的 printf 格式不會自己乘 100，先換算成百分比數值。
+        detail["same_sign_share"] = detail["same_sign_share"] * 100.0
         st.dataframe(
-            table[
+            detail[
                 [
                     "label",
                     "unit",
-                    "role",
-                    "raw_coefficient",
-                    "ci_low",
-                    "ci_high",
-                    "ci_crosses_zero",
+                    "median_raw",
+                    "ci_low_raw",
+                    "ci_high_raw",
+                    "p5_raw",
+                    "p95_raw",
+                    "n_specs",
+                    "n_rows",
+                    "n_load_bins",
+                    "within_load_variation_ratio",
+                    "same_sign_share",
+                    "verdict",
+                    "undetermined_reason",
                 ]
             ],
             width="stretch",
@@ -1335,14 +1911,38 @@ def _render_parameter_panel(
             column_config={
                 "label": "參數",
                 "unit": "單位",
-                "role": "角色",
-                "raw_coefficient": st.column_config.NumberColumn(
-                    "每單位影響", format="%+.6g"
+                "median_raw": st.column_config.NumberColumn(
+                    "每單位影響", format="%+.6g", help="主規格（10 kW 負載分箱）"
                 ),
-                "ci_low": st.column_config.NumberColumn("下限", format="%+.6g"),
-                "ci_high": st.column_config.NumberColumn("上限", format="%+.6g"),
-                "ci_crosses_zero": "區間跨 0",
+                "ci_low_raw": st.column_config.NumberColumn(
+                    "95% CI 下限", format="%+.6g"
+                ),
+                "ci_high_raw": st.column_config.NumberColumn(
+                    "95% CI 上限", format="%+.6g"
+                ),
+                "p5_raw": st.column_config.NumberColumn(
+                    "分箱敏感度下限", format="%+.6g"
+                ),
+                "p95_raw": st.column_config.NumberColumn(
+                    "分箱敏感度上限", format="%+.6g"
+                ),
+                "n_specs": st.column_config.NumberColumn("成功分箱規格數", format="%d"),
+                "n_rows": st.column_config.NumberColumn("成對有效列", format="%d"),
+                "n_load_bins": st.column_config.NumberColumn("製冷量分箱數", format="%d"),
+                "within_load_variation_ratio": st.column_config.NumberColumn(
+                    "同冷量內變動保留率", format="%.3f"
+                ),
+                "same_sign_share": st.column_config.NumberColumn(
+                    "同號率", format="%.1f%%", help="與 10 kW 主分箱估計同號的分箱規格比例"
+                ),
+                "verdict": "理論比對",
+                "undetermined_reason": "備註",
             },
+        )
+        st.caption(
+            "95% CI 是主規格的日期群聚穩健信賴區間；分箱敏感度上下限則比較 "
+            "5、10、20 kW 製冷量分箱。兩者都跨過 0 時，不應判讀方向。"
+            "各列是獨立模型，不能把不同參數的影響直接相加；要預測請用「模型驗證」分頁。"
         )
 
     st.markdown("#### ② 影響隨時間的變化")
@@ -1352,7 +1952,8 @@ def _render_parameter_panel(
         window_days = int(cfg["robustness"]["rolling"]["window_days"])
         step_days = int(cfg["robustness"]["rolling"]["step_days"])
         st.caption(
-            f"每個點以往前 {window_days} 天的資料估計，每 {step_days} 天更新一次。"
+            f"每個點以往前 {window_days} 天的資料估計，每 {step_days} 天更新一次；"
+            f"每個參數仍獨立使用 {primary_width:g} kW 製冷量分箱模型。"
         )
         st.altair_chart(_panel_trend_chart(blocks.trend.paths), width="stretch")
         moved = blocks.trend.summary.assign(
@@ -1380,6 +1981,263 @@ def _render_parameter_panel(
 
     for warning in blocks.warnings:
         st.caption(warning)
+
+
+def _parameter_target_display(cfg: dict, variable: str) -> str:
+    """參數看板的目標名稱要反映實際分析來源。"""
+    source = str(
+        cfg.get("robustness", {})
+        .get("targets", {})
+        .get(variable, {})
+        .get("analysis_source", "observed")
+    )
+    if variable == "cop" and source == "calculated_ratio":
+        return "計算 COP（製冷量 ÷ 電功率）"
+    return _display_label_short(cfg, variable)
+
+
+def _unit_of(cfg: dict, variable: str) -> str:
+    """目標的顯示單位；COP 在設定檔標成 "#"，畫面上寫 COP 比空字串清楚。"""
+    if variable == "cop":
+        return "COP"
+    unit = str(
+        cfg.get("variables", {}).get("metadata", {}).get(variable, {}).get("unit", "")
+    ).strip()
+    if unit in {"", "#", "—"}:
+        return _display_label_short(cfg, variable)
+    return unit
+
+
+def _trend_predictor_options(cfg: dict, target: str) -> list[str]:
+    """模型參數加上可安全以定義式呈現的電功率負載率。"""
+    options = candidate_pool(cfg, target)
+    primary = cfg.get("variables", {}).get("primary", [])
+    if "load_ratio" in primary and "load_ratio" not in options:
+        options.append("load_ratio")
+    return options
+
+
+def _render_conditional_trend_panel(
+    cfg: dict,
+    path: Path,
+    start: pd.Timestamp,
+    end_exclusive: pd.Timestamp,
+    machines: list[str],
+) -> None:
+    """以相同條件比較兩種模型，或個別呈現其中一種。"""
+    st.subheader("同製冷量條件趨勢")
+    st.caption(
+        "GAM 與 XGBoost 可疊在同一張圖比較；兩者共用機台、目標、參數及固定製冷量，"
+        "並只畫所選製冷量附近實際出現的參數 P05–P95 範圍。"
+        "電功率負載率因為是 kW / 118，選取後改用公式換算。"
+    )
+    targets = [str(value) for value in cfg["model_validation"]["targets"]]
+    selectors = st.columns([1.25, 1.0, 1.8, 2.5, 2.0])
+    with selectors[1]:
+        machine = st.selectbox("機台", machines, key="trend_machine")
+    with selectors[2]:
+        target = st.selectbox(
+            "分析目標",
+            targets,
+            format_func=lambda value: _parameter_target_display(cfg, value),
+            key="trend_target",
+        )
+    options = _trend_predictor_options(cfg, target)
+    default_index = options.index("cwrt") if "cwrt" in options else 0
+    with selectors[3]:
+        predictor = st.selectbox(
+            "分析參數",
+            options,
+            index=default_index,
+            format_func=lambda value: _variable_display(cfg, value),
+            key=f"trend_predictor_{target}",
+        )
+    formula_identity = predictor == "load_ratio"
+    with selectors[0]:
+        model_kind = st.selectbox(
+            "趨勢模型",
+            ["公式換算"]
+            if formula_identity
+            else ["GAM + XGBoost", "GAM", "XGBoost"],
+            key=("trend_formula_kind" if formula_identity else "trend_model_kind"),
+            disabled=formula_identity,
+        )
+    if formula_identity:
+        st.info(
+            "電功率負載率定義為 kW / 118；此選項顯示精確公式關係，"
+            "不使用 GAM 或 XGBoost，以避免用目標解釋目標。"
+        )
+
+    try:
+        if formula_identity:
+            support = cached_power_load_ratio_support(
+                str(path),
+                path.stat().st_mtime_ns,
+                str(start),
+                str(end_exclusive),
+                machine,
+                target,
+            )
+        else:
+            support_function = (
+                cached_gam_trend_support
+                if model_kind == "GAM"
+                else cached_xgb_trend_support
+            )
+            support = support_function(
+                str(path),
+                path.stat().st_mtime_ns,
+                str(start),
+                str(end_exclusive),
+                machine,
+                target,
+                predictor,
+            )
+    except ValueError as error:
+        st.warning(str(error))
+        return
+
+    load_step = 1.0 if support.load_high - support.load_low >= 10.0 else 0.1
+    with selectors[4]:
+        fixed_load_kw = st.slider(
+            "固定製冷量",
+            min_value=float(support.load_low),
+            max_value=float(support.load_high),
+            value=float(support.load_median),
+            step=load_step,
+            format="%.1f kW",
+            key=_widget_key(
+                "trend_load",
+                model_kind,
+                machine,
+                target,
+                predictor,
+                start,
+                end_exclusive,
+            ),
+        )
+
+    signature = (
+        str(start),
+        str(end_exclusive),
+        model_kind,
+        machine,
+        target,
+        predictor,
+        round(float(fixed_load_kw), 6),
+        path.stat().st_mtime_ns,
+    )
+    update_label = (
+        "更新負載率公式趨勢"
+        if formula_identity
+        else f"更新 {model_kind} 趨勢"
+    )
+    run = st.button(update_label, type="primary", key="conditional_trend_run")
+    if run:
+        st.session_state["conditional_trend_signature"] = signature
+    if st.session_state.get("conditional_trend_signature") != signature:
+        st.caption(f"設定完成後請按「{update_label}」。")
+        return
+
+    gam_result: GamTrendResult | None = None
+    xgb_result: XgbTrendResult | None = None
+    formula_result: PowerLoadRatioTrendResult | None = None
+    arguments = (
+        str(path),
+        path.stat().st_mtime_ns,
+        str(start),
+        str(end_exclusive),
+        machine,
+        target,
+        predictor,
+        float(fixed_load_kw),
+    )
+    try:
+        if formula_identity:
+            formula_result = cached_power_load_ratio_trend(
+                str(path),
+                path.stat().st_mtime_ns,
+                str(start),
+                str(end_exclusive),
+                machine,
+                target,
+                float(fixed_load_kw),
+            )
+        else:
+            if model_kind in {"GAM + XGBoost", "GAM"}:
+                gam_result = cached_gam_trend(*arguments)
+            if model_kind in {"GAM + XGBoost", "XGBoost"}:
+                xgb_result = cached_xgb_trend(*arguments)
+    except ValueError as error:
+        st.warning(str(error))
+        return
+
+    if formula_result is not None:
+        st.altair_chart(
+            _power_load_ratio_trend_chart(formula_result, cfg), width="stretch"
+        )
+        st.markdown(
+            f"**{_power_load_ratio_trend_sentence(formula_result, cfg)}**"
+        )
+        st.caption(
+            f"{formula_result.machine}｜{formula_result.frequency}｜"
+            f"有效資料 {formula_result.n_rows:,} 筆｜{formula_result.formula}｜"
+            f"來源：{formula_result.source_label}。參數範圍取自固定負載 "
+            f"±{formula_result.support_load_half_width_kw:g} kW 的"
+            f" {formula_result.support_rows:,} 筆資料。"
+            "紫線是欄位定義的精確換算，不是統計關聯、模型重要度或因果效果。"
+        )
+    elif gam_result is not None and xgb_result is not None:
+        st.altair_chart(
+            _combined_trend_chart(gam_result, xgb_result, cfg), width="stretch"
+        )
+        st.markdown(
+            f"**{_combined_trend_sentence(gam_result, xgb_result, cfg)}**"
+        )
+        if not xgb_result.validated:
+            st.warning(
+                "XGBoost 曲線尚未通過時間外驗證："
+                f"{xgb_result.validation_message}"
+            )
+        st.caption(
+            f"{gam_result.machine}｜{gam_result.frequency}｜"
+            f"有效資料 {gam_result.n_rows:,} 筆｜藍線：GAM，淡藍區：GAM 95% CI，"
+            f"橘線：XGBoost。{xgb_result.validation_message}；"
+            f"XGBoost 測試 R² 中位數 {xgb_result.test_r_squared:.3f}、"
+            f"RMSE {xgb_result.test_rmse:.3f}、"
+            f"外插比例中位數 {xgb_result.test_extrapolation_share:.1%}。"
+            f"參數範圍取自固定負載 ±{gam_result.support_load_half_width_kw:g} kW 的"
+            f" {gam_result.support_rows:,} 筆資料。這是條件關聯，不代表因果。"
+        )
+    elif xgb_result is not None:
+        st.altair_chart(_xgb_trend_chart(xgb_result, cfg), width="stretch")
+        st.markdown(f"**{_xgb_trend_sentence(xgb_result, cfg)}**")
+        if not xgb_result.validated:
+            st.warning(
+                "這條曲線尚未通過時間外驗證："
+                f"{xgb_result.validation_message}"
+            )
+        st.caption(
+            f"{xgb_result.machine}｜{xgb_result.frequency}｜"
+            f"有效資料 {xgb_result.n_rows:,} 筆｜"
+            f"目標來源：{xgb_result.source_label}｜"
+            f"{xgb_result.validation_message}｜"
+            f"測試 R² 中位數 {xgb_result.test_r_squared:.3f}、"
+            f"RMSE {xgb_result.test_rmse:.3f}、"
+            f"測試外插比例中位數 {xgb_result.test_extrapolation_share:.1%}。"
+            f"參數範圍取自固定負載 ±{xgb_result.support_load_half_width_kw:g} kW 的"
+            f" {xgb_result.support_rows:,} 筆資料。這是條件關聯，不代表因果。"
+        )
+    elif gam_result is not None:
+        st.altair_chart(_gam_trend_chart(gam_result, cfg), width="stretch")
+        st.markdown(f"**{_gam_trend_sentence(gam_result, cfg)}**")
+        st.caption(
+            f"{gam_result.machine}｜{gam_result.frequency}｜"
+            f"有效資料 {gam_result.n_rows:,} 筆｜"
+            f"目標來源：{gam_result.source_label}｜淡色區域為 95% CI。"
+            f"參數範圍取自固定負載 ±{gam_result.support_load_half_width_kw:g} kW 的"
+            f" {gam_result.support_rows:,} 筆資料。這是同製冷量條件關聯，不代表因果。"
+        )
 
 
 def _display_label_short(cfg: dict, variable: str) -> str:
@@ -1498,9 +2356,18 @@ def main() -> None:
 
     # 現階段開放既有探索功能及具有時間外測試的模型驗證。
     # Lag、Partial、MI、Verdict、品質頁與舊版樣本內多元 UI 仍不建立分頁。
-    panel_tab, timestamp_tab, query_tab, overview, matrix_tab, model_tab = st.tabs(
+    (
+        panel_tab,
+        gam_tab,
+        timestamp_tab,
+        query_tab,
+        overview,
+        matrix_tab,
+        model_tab,
+    ) = st.tabs(
         [
             "參數看板",
+            "GAM + XGBoost 趨勢",
             "Timestamp 趨勢查詢",
             "資料檢視表",
             "OLS 線性回歸",
@@ -1511,6 +2378,11 @@ def main() -> None:
 
     with panel_tab:
         _render_parameter_panel(
+            cfg, path, start, end_exclusive, selected_machines
+        )
+
+    with gam_tab:
+        _render_conditional_trend_panel(
             cfg, path, start, end_exclusive, selected_machines
         )
 
@@ -1896,9 +2768,12 @@ def main() -> None:
 
     with model_tab:
         st.subheader("MLR 與 XGBoost 時間外驗證")
+        rolling = cfg["model_validation"]["rolling"]
         st.caption(
-            "每台機台分開建模；兩種模型使用同一批共同完整列，以及依 timestamp 排序的"
-            "訓練 60%／驗證 20%／測試 20%。Tagname threshold 不參與選樣或模型。"
+            "每台機台分開建模；兩種模型使用同一批共同完整列。預設以日曆窗切出最多 "
+            f"{int(rolling['n_segments'])} 個測試段，每段 {int(rolling['segment_days'])} 天，"
+            f"測試期之前保留 {int(rolling['validation_days'])} 天作驗證期。"
+            "期間不足時自動退回單次切分並提示。Tagname threshold 不參與選樣或模型。"
         )
         model_settings = cfg["model_validation"]
         selector_target, selector_features, selector_hac = st.columns([2, 5, 2])
@@ -2077,6 +2952,16 @@ def main() -> None:
                         )
 
                 with comparison_tab:
+                    st.markdown("#### 驗證有效性")
+                    st.caption(
+                        "樹模型無法外插。任一解釋變數有太多測試樣本落在訓練範圍外時，"
+                        "該段的 MLR 與 XGBoost 指標不可直接比較；先看這張圖再看下面的指標。"
+                    )
+                    st.altair_chart(
+                        _model_extrapolation_chart(validation_result.splits, cfg),
+                        width="stretch",
+                    )
+                    st.markdown("#### 每段 Test RMSE")
                     st.altair_chart(
                         _model_metric_chart(validation_result.metrics),
                         width="stretch",
@@ -2085,12 +2970,30 @@ def main() -> None:
                     comparison_table["xgb_rmse_improvement_pct"] = (
                         comparison_table["xgb_rmse_improvement"] * 100.0
                     )
+                    comparison_table["mean_extrapolation_share"] = (
+                        comparison_table["mean_extrapolation_share"] * 100.0
+                    )
                     st.dataframe(
                         comparison_table,
                         width="stretch",
                         hide_index=True,
                         column_config={
                             "machine": "機台",
+                            "n_segments": st.column_config.NumberColumn(
+                                "測試段數", format="%d"
+                            ),
+                            "n_comparable_segments": st.column_config.NumberColumn(
+                                "可比較段數", format="%d"
+                            ),
+                            "mean_extrapolation_share": st.column_config.NumberColumn(
+                                "平均外插比例", format="%.1f%%"
+                            ),
+                            "xgb_better_segments": st.column_config.NumberColumn(
+                                "XGBoost 較佳段數", format="%d"
+                            ),
+                            "mlr_positive_r_squared_segments": st.column_config.NumberColumn(
+                                "MLR 正 R² 段數", format="%d"
+                            ),
                             "mlr_test_rmse": st.column_config.NumberColumn(
                                 "MLR Test RMSE", format="%.4f"
                             ),

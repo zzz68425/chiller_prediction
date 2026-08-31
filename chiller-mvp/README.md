@@ -18,9 +18,14 @@
   `refrigerant_lift = C_T - E_T` 建立衍生欄位，來源缺值時不補值。
 - 分析資料另保存冰水／冷卻水溫差、118 kW 基準負載率、冷媒壓縮比與高低壓差；
   全部由同一機台、同一分鐘的原始量測計算，不作額外有效值門檻。
-- 相關性、MLR 與 XGBoost 都不等於因果。
-- MLR 用於係數解釋；XGBoost 只作非線性 challenger 與時間外驗證，不交付線上預測、
-  自動控制或最佳化系統。
+- 相關性、MLR、GAM 與 XGBoost 都不等於因果。
+- 參數看板 ① 對每個參數分開擬合 `目標 ~ 參數 + 製冷量分箱固定效果 + 分箱內製冷量`。
+  主規格使用 10 kW 分箱，5／20 kW 只作敏感度；使用者選擇的分析頻率會直接決定估計
+  資料，增減其他參數不會改變既有參數的係數。各列仍是不同模型，不能拼成預測算式。
+- P5 與參數看板都使用單參數條件式關聯比對 docx 理論方向；P5 另提供跨機台共同負載
+  支撐與 GAM，參數看板則依目前選定機台、期間及頻率即時計算。
+- MLR 用於係數解釋；XGBoost 用於單參數非線性趨勢、challenger 與時間外驗證，
+  不交付線上預測、自動控制或最佳化系統。
 - 兩種模型按機台分開，使用相同 complete-case 資料及時間順序切分；不得用隨機切分
   混入未來資料。
 - Tagname v3 threshold 只在 OLS 圖以紅色虛線標示，不參與清洗、篩選或模型估計。
@@ -49,10 +54,13 @@ uv run python -m scripts.prepare_analysis
 # 4. 完整相關性分析、圖表、verdict 與報告
 uv run python -m scripts.p4_correlation
 
-# 5. 測試
+# 5. 跨機台條件式 MLR／GAM，與 docx 理論方向表逐列比對
+uv run python -m scripts.p5_theory_check
+
+# 6. 測試
 uv run python -m unittest discover -s tests -v
 
-# 6. 互動式 Dashboard
+# 7. 互動式 Dashboard
 uv run streamlit run dashboard/app.py
 ```
 
@@ -69,8 +77,10 @@ uv run streamlit run dashboard/app.py
 | `artifacts/analysis_quality.json` | 篩選漏斗、缺值與一致性觀察 | 不進 Git |
 | `outputs/tables/` | 各方法 CSV 與所有無序配對的 verdict | 可重建，不進 Git |
 | `outputs/figures/` | heatmap、lag、partial 等圖 | 可重建，不進 Git |
+| `artifacts/theory_check_support.json` | 跨機台共同負載支撐區間與各機台列數 | 不進 Git |
 | `outputs/CORRELATION_REPORT.md` | 自動產生的中文主報告 | 進 Git |
 | `outputs/TARGET_DRIVER_REPORT.md` | 預設目標模型的係數、診斷與限制 | 進 Git |
+| `outputs/THEORY_CHECK_REPORT.md` | docx 理論方向表的逐列比對結果 | 進 Git |
 | `outputs/IMPLEMENTATION_LOG.md` | 開發決策與驗收紀錄 | 進 Git |
 
 ## 批次分析內容
@@ -88,6 +98,9 @@ uv run streamlit run dashboard/app.py
 - 標準化係數、HAC 95% 信賴區間、動態 partial correlation、VIF 與跨機台／月份穩定性
 - Dashboard 模型驗證後端另以 `thermal_kw` 為固定負載控制，比較多元 OLS 與 XGBoost
   的 validation／test MAE、RMSE、R²，並提供測試集 permutation importance
+- 理論方向檢驗（P5）：跨機台共同負載支撐內的單參數條件式 MLR、「機台×日期」群聚
+  穩健標準誤、BH-FDR 多重比較校正，以及 `目標 ~ s(製冷量) + s(參數) + 機台` 的 GAM
+  曲線判讀；結果逐列比對 `theory_directions`，判定符合／部分符合／不符合
 - Tagname 單位、說明與參考值；參考值不改變任何資料列
 
 ## 目前 Dashboard
@@ -97,7 +110,8 @@ uv run streamlit run dashboard/app.py
 - Timestamp 趨勢共用日期、機台與分析頻率篩選，一次可選最多 6 個變數，並提供標準化疊圖、
   原始值分圖及最多兩個變數的雙軸原始值模式。
 - BMS 原始 COP 可用於 Timestamp、DuckDB 資料檢視表、OLS 與相關矩陣；不假設其來源公式，
-  也不以 `thermal_kw / elec_kw` 重算。零值、負值與極端值依目前規則保留。
+  也不覆寫原始欄位。參數看板是唯一例外：為了讓 kW 與 COP 使用一致定義，它在選定頻率
+  彙整後計算 `thermal_kw / elec_kw`；零值、負值與極端 BMS COP 仍原樣保留於其他分頁。
 - 冷媒冷凝飽和溫度、蒸發飽和溫度與衍生 Lift 同樣可用於四個 Dashboard 分頁；Lift
   是精確線性組合，未來多元迴歸不可與兩個來源溫度同時當作解釋變數。
 - 冰水溫差、冷卻水溫差、負載率、冷媒壓縮比與高低壓差也可用於前四個探索分頁。負載率保存
@@ -112,7 +126,21 @@ uv run streamlit run dashboard/app.py
 - 預設分機台估計；散點可抽樣，但斜率、截距與模型摘要使用全部有效配對。
 - 「模型驗證」直接選擇功率或 BMS COP 作為分析目標，不顯示額外的「驗證問題」欄位。
   `thermal_kw` 固定作為負載控制；功率模型排除 `load_ratio` 與 COP，COP 模型排除
-  `elec_kw` 與 `load_ratio`，確定性恆等式也不得三欄全選。
+  `elec_kw`、`load_ratio` 與 `cw_delta_t`，確定性恆等式也不得三欄全選。
+- 參數看板顯示 10 kW 製冷量分箱主估計、日期群聚穩健 95% CI、5／20 kW 分箱敏感度與
+  理論方向比對；同製冷量內變動不足、CI 含 0 或敏感度方向翻轉時標為「不判定」。穩定但
+  與理論相反的結果保留為診斷警示，不改寫係數，也不得產生調整建議。
+- 「GAM + XGBoost 趨勢」分頁可將兩種模型疊在同一張圖，也可個別顯示；兩者使用
+  同一台機台、同一目標、同一參數與相同固定製冷量。
+  GAM 使用 15 分鐘資料擬合 `目標 ~ s(製冷量) + s(參數)`，並畫一條預測曲線與淡色
+  95% CI；XGBoost 只以「製冷量 + 所選參數」預測電功率，COP 則固定以
+  `製冷量 / XGBoost 預測電功率` 換算，確保兩個目標彼此一致。兩者固定使用者選擇的
+  製冷量，而且只畫該負載附近實際出現的參數 P05–P95 支撐。比較模式以藍線與淡色
+  95% CI 顯示 GAM、橘線顯示 XGBoost。XGBoost 另做滾動時間外驗證，未通過時在圖下方
+  明確警示。分析參數另包含電功率負載率；因其定義為 `elec_kw / 118`，選取後自動改成
+  紫色公式曲線：kW 使用 `118 × 負載率`，COP 使用
+  `固定製冷量 / (118 × 負載率)`，不擬合 GAM／XGBoost，也不宣稱為參數效果。
+  本版不加入其他參數或參數間交互作用。
 - MLR 顯示實際名稱算式、原始係數、標準化 β、HAC 95% CI 與 VIF；XGBoost 使用同一時間
   切分，比較 validation／test 指標並顯示測試集 permutation importance。
 - 固定製冷量情境的調整前後都使用完全相同的 `thermal_kw`；「目前製冷量 ±5%」與

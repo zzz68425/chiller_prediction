@@ -85,7 +85,7 @@ variables:
     refrigerant_pressure_delta:
       source_item: H_P - L_P
       label: 冷媒高低壓差
-      unit: kg/m³
+      unit: kg/cm²
       category: 冷媒側衍生特徵
       reference_note: 由同一機台、同一分鐘的 H_P - L_P 計算；沿用來源點位單位，不使用 threshold 單位換算。「壓差愈大、主機功率愈高」保留為待驗證假設，不作清洗門檻或因果結論。
     cond_sat_t:
@@ -206,14 +206,32 @@ model_validation:
   # elec_kw / load_ratio 是確定性關係；COP 來源未知時也不拿功率欄反推 COP。
   leakage_exclusions:
     elec_kw: [load_ratio, cop]
-    cop: [elec_kw, load_ratio]
+    cop: [elec_kw, load_ratio, cw_delta_t]
   # 三欄同放會形成精確線性恆等式；允許使用其中兩個，不允許三個全選。
   exact_identity_groups:
     冰水溫差家族: {variables: [chrt, chst, chw_delta_t], max_selected: 2}
     冷卻水溫差家族: {variables: [cwst, cwrt, cw_delta_t], max_selected: 2}
     冷媒壓差家族: {variables: [h_p, l_p, refrigerant_pressure_delta], max_selected: 2}
     冷媒溫度Lift家族: {variables: [cond_sat_t, evap_sat_t, refrigerant_lift], max_selected: 2}
-  # 每台機台依 timestamp 排序；兩種模型使用完全相同的三段資料。
+  # 每台機台依 timestamp 排序；每個驗證段內，兩種模型使用相同資料切分。
+  # 驗證方式。rolling 為現行預設：單次切分會讓訓練期與測試期落在不同季節，
+  # 實測 CH4 有 74% 的測試樣本超出訓練範圍，滾動累積只有 27%。
+  # single 保留供對照，行為與舊版完全相同。
+  validation_mode: rolling
+  rolling:
+    segment_days: 14
+    n_segments: 8
+    # 每段測試期之前保留的驗證期，供 XGBoost early stopping 使用。
+    validation_days: 7
+    # cumulative＝用測試期之前的所有資料；或填天數（例如 60）改用固定長度窗。
+    training_window: cumulative
+    minimum_train_rows: 200
+    minimum_test_rows: 50
+    # 段數不足時退回單次切分，不直接報錯。
+    minimum_segments: 2
+  # 任一解釋變數超過此比例的測試樣本落在訓練範圍外時，該段的模型比較不可採信。
+  extrapolation_warn_share: 0.20
+  # 以下只在 validation_mode: single 時使用。
   train_fraction: 0.6
   validation_fraction: 0.2
   test_fraction: 0.2
@@ -310,14 +328,63 @@ theory_directions:
     oa_t: {direction: down}
     elec_kw: {direction: down, conditional: true}
 
-# 後台穩健性檢驗。Dashboard 只顯示係數、趨勢與參數建議三塊；
-# 本節結果不直接呈現，只用來決定哪個參數可出現在建議卡以及信心標籤。
+# 參數看板的三塊（係數、趨勢、參數建議）。主估計由 conditional_effect 定義；
+# 舊 spec_curve 函式保留給離線敏感度與歷史測試，不再驅動畫面。
 robustness:
   load_control: thermal_kw
-  candidate_pool: [cwrt, chst, flow, oa_t, cond_sat_t, refrigerant_lift, refrigerant_pressure_delta]
-  # 各變數的下游（運轉結果）欄位。估計該變數效果時不得作為控制變數，
-  # 否則會把它的作用路徑堵住。這是本專案最關鍵的建模決定，故明列於設定。
+  # 參數看板的主估計：每個參數分開估計，製冷量用窄分箱固定效果控制，
+  # 並在分箱內保留一條製冷量斜率。這才對應「相同製冷量下看參數影響」。
+  # P5–P95 只反映 5/10/20 kW 分箱寬度的敏感度，不再混入其他參數、
+  # 不同分析頻率或季節規格。
+  conditional_effect:
+    frequencies: [15min, 1h, 6h]
+    primary_load_bin_width_kw: 10.0
+    sensitivity_load_bin_widths_kw: [5.0, 20.0]
+    minimum_rows: 150
+    minimum_load_bins: 2
+    minimum_rows_per_load_bin: 8
+    minimum_within_load_variation_ratio: 0.05
+  # 對外簡報用的單參數曲線：固定為 15 分鐘，一次只畫一台機台、一個目標與一個參數。
+  # 樣條自由度、懲罰及 P05–P95 支撐沿用 theory_check.gam，避免兩套 GAM 定義漂移。
+  gam_trend:
+    frequency: 15min
+    minimum_rows: 300
+    # 參數曲線的 X 範圍必須在所選負載附近實際出現；不足時依序放寬負載帶。
+    support_load_half_widths_kw: [5.0, 10.0, 20.0]
+    minimum_support_rows: 50
+  # XGBoost 趨勢與 GAM 共用資料定義及條件支撐；模型只放製冷量與一個選定參數。
+  # 沿用 model_validation 的滾動時間驗證；以各段 early stopping 輪數中位數選樹數，
+  # 正式曲線再以完整期間重訓。測試段只作驗證，不參與該段模型訓練。
+  xgb_trend:
+    frequency: 15min
+    minimum_rows: 300
+    minimum_rows_per_split: 50
+    minimum_comparable_segments: 2
+    minimum_test_r_squared: 0.0
+    maximum_test_extrapolation_share: 0.20
+  candidate_pool: [
+    cwrt, cwst, cw_delta_t,
+    chst, chrt, chw_delta_t, flow,
+    h_p, l_p, refrigerant_pressure_delta, refrigerant_compression_ratio,
+    cond_sat_t, evap_sat_t, refrigerant_lift,
+    oa_t,
+  ]
+  # load_ratio = elec_kw / 118，不放入模型候選池；趨勢分頁另以公式換算模式呈現。
+  # 目標本身的下游欄位。這些欄位含有目標的資訊，既不能當焦點也不能當控制變數，
+  # 否則等於用結果去解釋結果。cw_delta_t 由冷凝器熱平衡
+  # （排熱 = 製冷量 + 壓縮機功率 = 冷卻水流量 × 1.163 × 溫差）直接含有功率：
+  # 實測 R²(冷卻水溫差 ~ 製冷量+功率) = 0.692，其中功率額外貢獻 0.498。
+  target_downstream:
+    elec_kw: [load_ratio, cop, cw_delta_t]
+    cop: [elec_kw, load_ratio, cw_delta_t]
+  # 各變數的下游（運轉結果）欄位。參數看板雖採單參數估計、不會將它們當控制變數，
+  # 仍用本表提示同一路徑上的兩個關聯不可相加；離線多變數檢驗也沿用這些排除規則。
   downstream:
+    chrt: [chw_delta_t]
+    chw_delta_t: []
+    cwst: [cw_delta_t]
+    cw_delta_t: []
+    refrigerant_compression_ratio: []
     oa_t: [cwrt, cwst, cw_delta_t, cond_sat_t, h_p, refrigerant_lift, refrigerant_pressure_delta, refrigerant_compression_ratio]
     cwrt: [cwst, cw_delta_t, cond_sat_t, h_p, refrigerant_lift, refrigerant_pressure_delta, refrigerant_compression_ratio]
     chst: [chrt, chw_delta_t, evap_sat_t, l_p, refrigerant_lift, refrigerant_pressure_delta, refrigerant_compression_ratio]
@@ -327,23 +394,37 @@ robustness:
     h_p: [refrigerant_pressure_delta, refrigerant_compression_ratio]
     l_p: [refrigerant_pressure_delta, refrigerant_compression_ratio]
     refrigerant_lift: [refrigerant_pressure_delta, refrigerant_compression_ratio]
-  # 每個分析目標的可用性。definition_confirmed 為 false 時仍可看係數與趨勢，
-  # 但不提供參數建議：CURRENT_WORK_AND_ISSUES 問題 A 指出 BMS COP 公式未確認，
-  # 在確認前 predicted_cop 只能當候選診斷指標，不能作為調整依據。
+  # 每個分析目標的來源與可用性。COP 看板使用明確定義的計算值，BMS COP 仍可在
+  # 查詢、OLS 與相關矩陣中檢視，兩者不混用。
   targets:
     elec_kw:
       definition_confirmed: true
+      analysis_source: observed
+      recommendations_enabled: true
       # 建議卡可由「負載控制 ÷ 目標」換算 COP；只有目標是功率時成立。
       cop_conversion: true
+      # 基準 COP 的取法。ratio_median＝complete-case 內每列「製冷量 / 功率」的中位數；
+      # mean_ratio＝舊行為 mean(製冷量) / mean(功率)。
+      # 均值之比在功率變異大時系統性偏低（Jensen 不等式）：CH4 9.3396 vs 9.8407，
+      # 低 5.37%；CH5 7.2973 vs 7.2975，幾乎無差（該機台功率變異小）。偏低會讓建議卡
+      # 低報自己的效益，也對不上現場 BMS 螢幕看到的數字。
+      # 不直接讀 cop 欄，是為了不依賴尚未確認的 BMS COP 來源公式：CH4 上 BMS COP 中位
+      # 9.842 與每列比值中位 9.841 僅差 0.001，但 CH5 的 7.534 高出 3.2%，成因未明。
+      cop_baseline: ratio_median
     cop:
-      definition_confirmed: false
+      # 參數看板不用來源未確認且含極端值的 BMS COP；先依使用者選定頻率
+      # 彙整製冷量與功率，再計算 thermal_kw / elec_kw。原始欄位仍保留。
+      definition_confirmed: true
+      analysis_source: calculated_ratio
       cop_conversion: false
-      unconfirmed_reason: BMS COP 來源公式未確認，暫不提供參數建議
-  # 只用來統計並提示資料品質，不刪除任何資料列。
+      recommendations_enabled: false
+      recommendations_disabled_reason: thermal_kw 單位與公式未確認，計算 COP 暫不提供參數調整建議
+  # 原始資料永不刪除；參數看板的模型樣本會排除不符合此範圍的目標值。
   target_quality:
     cop: {minimum_exclusive: 0.0, maximum: 30.0}
   spec_curve:
-    max_controls: 3
+    # 舊版多控制變數規格曲線；只供離線稽核與相容性測試，不供參數看板主估計。
+    max_controls: 2
     frequencies: [1h, 6h]
     season_options: [false, true]
     season_harmonics: 2
@@ -377,3 +458,57 @@ robustness:
       label: 提高冰水出水溫度
       hint: 主機設定
       step: 1.0
+
+# 理論方向檢驗（P5）。回答 docx 的三個問題並比對其「理論上各參數與 Chiller
+# kW、COP 的關係」表；方向表本身已編碼在上面的 theory_directions。
+#
+# 方法取自 MLR／GAM 分析包，改用本專案的欄名、頻率與資料契約重寫：
+#   1. 跨機台共同負載支撐：取各機台 thermal_kw 分位數的交集，讓 CH4／CH5 在
+#      相同製冷量範圍內比較，不用任一台自己的運轉區間去外推另一台。
+#   2. 一次一個參數的條件式 MLR：控制變數固定為「製冷量分箱 + 機台」，不放
+#      其他操作參數。因此估到的是該參數的「總條件關聯」（含經由下游的路徑），
+#      與參數看板的估計語意一致；P5 另著重跨機台共同支撐與 FDR 全域檢核。
+#   3.「機台×日期」群聚穩健標準誤：容許同一天內任意自相關與異質變異，不需要
+#      HAC 的等距時間假設（CURRENT_WORK_AND_ISSUES 問題 J）。
+#   4. BH-FDR：一次檢驗 15+ 個參數 × 2 個目標，未校正的 p 值會高估顯著數量。
+#   5. GAM（statsmodels GLMGam）：目標 ~ s(製冷量) + s(參數) + 機台。線性係數
+#      的符號無法表達 theory_directions 裡的 optimum（∩），必須用曲線判讀。
+#
+# 本節沿用專案契約：不清洗資料、不用 Tagname threshold 篩樣本、不宣稱因果。
+theory_check:
+  frequency: 15min
+  load_control: thermal_kw
+  load_bin_width_kw: 10.0
+  targets: [elec_kw, cop]
+  # 跨機台共同負載支撐的分位數；[0.05, 0.95] 沿用分析包設定。
+  common_support_quantiles: [0.05, 0.95]
+  # common／CH4／CH5／load_* 全部在共同支撐內估計，彼此可比；
+  # full 是唯一使用全部資料的規格，樣本多但兩台負載分布不重疊，只作對照。
+  scopes: [common, full, CH4, CH5, load_low, load_mid, load_high]
+  primary_scope: common
+  # 一致性判定用的規格：主規格方向要與這些規格一致才算「符合」。
+  consistency_scopes: [CH4, CH5, load_low, load_mid, load_high]
+  minimum_rows: 300
+  minimum_clusters: 10
+  confidence: 0.95
+  fdr_method: fdr_bh
+  fdr_alpha: 0.05
+  # 負載分箱寬度敏感度；只檢查方向是否翻轉，不進 FDR。
+  load_bin_sensitivity_kw: [25.0, 50.0]
+  gam:
+    # BSplines 自由度與次數，順序為 [製冷量, 參數]。
+    spline_df: [10, 8]
+    spline_degree: 3
+    # 固定平滑懲罰，不做 select_penweight：成本高，且會讓結果隨資料版本漂移。
+    alpha: [1.0, 1.0]
+    grid_points: 61
+    # 只在參數實際觀察到的 p05–p95 區間判讀曲線，不外推。
+    curve_quantiles: [0.05, 0.95]
+    max_rows: 20000
+    random_state: 0
+    # 曲線分類門檻，沿用分析包。
+    flat_sd_fraction: 0.03
+    interior_fraction: 0.15
+    turning_prominence: 0.25
+    monotonic_fraction: 0.70
+    monotonic_rho: 0.70

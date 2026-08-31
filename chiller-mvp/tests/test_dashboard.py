@@ -7,6 +7,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -359,23 +360,278 @@ class DashboardTests(unittest.TestCase):
         # 沒有 Streamlit runtime 時仍必須能走完，不可因為讀取 NaN 而拋錯。
         module._render_suggestion_card(blocked, "冰水主機電功率")
 
+    def test_parameter_panel_labels_calculated_cop_explicitly(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        cfg = module.load_config(module.CONFIG_PATH)
+        self.assertEqual(
+            module._parameter_target_display(cfg, "cop"),
+            "計算 COP（製冷量 ÷ 電功率）",
+        )
+        self.assertEqual(module._unit_of(cfg, "cop"), "COP")
+
+    def test_trend_selector_exposes_load_ratio_without_model_leakage(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        cfg = module.load_config(module.CONFIG_PATH)
+        self.assertIn("load_ratio", module._trend_predictor_options(cfg, "elec_kw"))
+        self.assertNotIn("load_ratio", module.candidate_pool(cfg, "elec_kw"))
+
+    def test_power_load_ratio_uses_a_separate_formula_chart(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        cfg = module.load_config(module.CONFIG_PATH)
+        result = SimpleNamespace(
+            curve=pd.DataFrame(
+                {
+                    "parameter_value": [0.5, 0.75],
+                    "predicted": [59.0, 88.5],
+                    "predicted_power": [59.0, 88.5],
+                }
+            ),
+            target="elec_kw",
+            predictor_low=0.5,
+            predictor_high=0.75,
+            trend="單調上升",
+        )
+        chart = module._power_load_ratio_trend_chart(result, cfg)
+        self.assertEqual(chart.mark.type, "line")
+        self.assertEqual(chart.mark.color, "#7554A3")
+        sentence = module._power_load_ratio_trend_sentence(result, cfg)
+        self.assertIn("50.0%", sentence)
+        self.assertIn("75.0%", sentence)
+        self.assertIn("單調上升", sentence)
+
+    def test_gam_trend_chart_is_one_simple_curve(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        cfg = module.load_config(module.CONFIG_PATH)
+        curve = pd.DataFrame(
+            {
+                "parameter_value": [20.0, 25.0, 30.0],
+                "predicted": [40.0, 50.0, 60.0],
+                "ci95_low": [39.0, 49.0, 59.0],
+                "ci95_high": [41.0, 51.0, 61.0],
+                "delta_from_reference": [-10.0, 0.0, 10.0],
+            }
+        )
+        result = module.GamTrendResult(
+            curve=curve,
+            machine="CH4",
+            target="elec_kw",
+            predictor="cwrt",
+            frequency="15min",
+            fixed_load_kw=450.0,
+            load_support_low=400.0,
+            load_support_high=500.0,
+            predictor_low=20.0,
+            predictor_high=30.0,
+            predictor_reference=25.0,
+            reference_prediction=50.0,
+            support_load_half_width_kw=5.0,
+            support_rows=120,
+            average_slope=2.0,
+            net_change=20.0,
+            trend="單調上升",
+            turning_point=float("nan"),
+            n_rows=1000,
+            rows_fitted=1000,
+            deviance_explained=0.9,
+            source_label="BMS elec_kw",
+        )
+        chart = module._gam_trend_chart(result, cfg)
+        self.assertEqual([layer.mark.type for layer in chart.layer], ["area", "line"])
+        self.assertEqual(chart.properties().height, 430)
+        sentence = module._gam_trend_sentence(result, cfg)
+        self.assertIn("固定製冷量 450.0 kW", sentence)
+        self.assertIn("單調上升", sentence)
+        self.assertIn("+2 kW/°C", sentence)
+
+    def test_xgb_trend_chart_is_one_simple_curve(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        cfg = module.load_config(module.CONFIG_PATH)
+        curve = pd.DataFrame(
+            {
+                "parameter_value": [20.0, 25.0, 30.0],
+                "predicted": [40.0, 50.0, 60.0],
+                "predicted_power": [40.0, 50.0, 60.0],
+                "delta_from_reference": [-10.0, 0.0, 10.0],
+            }
+        )
+        result = module.XgbTrendResult(
+            curve=curve,
+            machine="CH4",
+            target="elec_kw",
+            predictor="cwrt",
+            frequency="15min",
+            fixed_load_kw=450.0,
+            load_support_low=400.0,
+            load_support_high=500.0,
+            predictor_low=20.0,
+            predictor_high=30.0,
+            predictor_reference=25.0,
+            reference_prediction=50.0,
+            support_load_half_width_kw=5.0,
+            support_rows=120,
+            average_slope=2.0,
+            net_change=20.0,
+            trend="單調上升",
+            turning_point=float("nan"),
+            n_rows=1000,
+            train_rows=1000,
+            validation_rows=200,
+            test_rows=200,
+            test_mae=1.0,
+            test_rmse=1.2,
+            test_r_squared=0.8,
+            test_extrapolation_share=0.02,
+            n_segments=4,
+            n_comparable_segments=4,
+            best_iteration=90,
+            validated=True,
+            validation_message="時間外驗證通過",
+            source_label="XGBoost 預測電功率",
+        )
+        chart = module._xgb_trend_chart(result, cfg)
+        self.assertEqual(chart.mark.type, "line")
+        self.assertEqual(chart.properties().height, 430)
+        sentence = module._xgb_trend_sentence(result, cfg)
+        self.assertIn("固定製冷量 450.0 kW", sentence)
+        self.assertIn("XGBoost", sentence)
+        self.assertIn("+2 kW/°C", sentence)
+
+    def test_gam_and_xgb_can_share_one_comparison_chart(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        cfg = module.load_config(module.CONFIG_PATH)
+        gam = SimpleNamespace(
+            curve=pd.DataFrame(
+                {
+                    "parameter_value": [20.0, 25.0, 30.0],
+                    "predicted": [40.0, 50.0, 60.0],
+                    "ci95_low": [39.0, 49.0, 59.0],
+                    "ci95_high": [41.0, 51.0, 61.0],
+                }
+            ),
+            predictor="cwrt",
+            target="elec_kw",
+            fixed_load_kw=450.0,
+            trend="單調上升",
+        )
+        xgb = SimpleNamespace(
+            curve=pd.DataFrame(
+                {
+                    "parameter_value": [20.0, 25.0, 30.0],
+                    "predicted": [41.0, 51.0, 59.0],
+                }
+            ),
+            trend="單調上升",
+        )
+        chart = module._combined_trend_chart(gam, xgb, cfg)
+        self.assertEqual(
+            [layer.mark.type for layer in chart.layer], ["area", "line"]
+        )
+        self.assertEqual(set(chart.layer[1].data["model"]), {"GAM", "XGBoost"})
+        self.assertEqual(chart.properties().height, 430)
+        sentence = module._combined_trend_sentence(gam, xgb, cfg)
+        self.assertIn("GAM", sentence)
+        self.assertIn("XGBoost", sentence)
+        self.assertIn("方向判讀一致", sentence)
+
     def test_panel_charts_build_from_robustness_tables(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        # ① 使用同製冷量主估計與分箱敏感度。
+        coefficients = pd.DataFrame(
+            {
+                "variable": ["cwrt", "chst"],
+                "label": ["冷卻水回水溫度", "冰水出水溫度"],
+                "unit": ["°C", "°C"],
+                "n_specs": [116, 88],
+                "median_raw": [2.774, 14.964],
+                "p5_raw": [2.331, -39.292],
+                "p95_raw": [3.940, 29.211],
+                "median_beta": [1.18, 0.20],
+                "p5_beta": [0.99, -0.52],
+                "p95_beta": [1.67, 0.39],
+                "same_sign_share": [1.0, 0.818],
+                "relative_variation": [0.479, 0.032],
+                "crosses_zero": [False, True],
+                "undetermined": [False, True],
+                "undetermined_reason": ["", "資料期間未曾調整"],
+                "verdict": ["符合理論", "不判定"],
+            }
+        )
+        chart = module._panel_coefficient_chart(coefficients, "電功率", "kW")
+        # 單一圖：長條 + 數值標籤；P5–P95 不進圖，只留在 tooltip 與展開表。
+        layers = chart.layer
+        self.assertEqual([layer.mark.type for layer in layers], ["bar", "text"])
+        # 長條畫原始單位的每單位影響，不是標準化 β。
+        self.assertEqual(layers[0].encoding.x.shorthand, "median_raw:Q")
+        self.assertEqual(layers[1].encoding.x.shorthand, "median_raw:Q")
+        # 每列至少保留 56 px，長條本身較窄，避免參數多時互相緊貼。
+        spec = chart.to_dict()
+        self.assertEqual(spec["height"], 168)
+        self.assertEqual(spec["layer"][0]["mark"]["height"], 14)
+        self.assertEqual(
+            spec["layer"][0]["encoding"]["y"]["scale"]["paddingInner"], 0.55
+        )
+
+    def test_undetermined_parameter_still_gets_a_grey_bar(self) -> None:
         module = importlib.import_module("dashboard.app")
         coefficients = pd.DataFrame(
             {
-                "variable": ["thermal_kw", "cwrt"],
-                "label": ["冰水主機製冷量", "冷卻水回水溫度"],
-                "unit": ["kW", "°C"],
-                "role": ["load_control", "predictor"],
-                "raw_coefficient": [0.04, 4.02],
-                "standardized_coefficient": [0.045, 1.18],
-                "ci_low": [0.02, 3.9],
-                "ci_high": [0.06, 4.1],
-                "ci_crosses_zero": [False, False],
+                "variable": ["cwrt", "chst"],
+                "label": ["冷卻水回水溫度", "冰水出水溫度"],
+                "unit": ["°C", "°C"],
+                "n_specs": [116, 88],
+                "median_raw": [2.774, 14.964],
+                "p5_raw": [2.331, -39.292],
+                "p95_raw": [3.940, 29.211],
+                "median_beta": [0.813, 0.122],
+                "p5_beta": [0.682, -0.309],
+                "p95_beta": [1.156, 0.230],
+                "same_sign_share": [1.0, 0.818],
+                "relative_variation": [0.479, 0.032],
+                "crosses_zero": [False, True],
+                "undetermined": [False, True],
+                "undetermined_reason": ["", "資料期間未曾調整"],
+                "verdict": ["符合理論", "不判定"],
             }
         )
-        chart = module._panel_coefficient_chart(coefficients)
-        self.assertEqual(chart.mark.type, "bar")
+        chart = module._panel_coefficient_chart(coefficients, "電功率", "kW")
+        rows = chart.data.set_index("variable")
+        # 不判定不再被歸零：長條照畫，只是塗成灰色。
+        self.assertAlmostEqual(float(rows.loc["chst", "median_raw"]), 14.964)
+        self.assertEqual(rows.loc["chst", "direction"], "不判定")
+        self.assertEqual(rows.loc["chst", "value_text"], "+14.96 kW/°C")
+        # 軸留餘裕，數值標籤才不會被切掉。
+        upper = chart.to_dict()["layer"][0]["encoding"]["x"]["scale"]["domain"][1]
+        self.assertGreater(upper, 14.964)
+
+    def test_panel_chart_labels_carry_the_unit(self) -> None:
+        module = importlib.import_module("dashboard.app")
+        coefficients = pd.DataFrame(
+            {
+                "variable": ["cwrt", "flow"],
+                "label": ["冷卻水回水溫度", "冰水流量"],
+                "unit": ["°C", "m³/Hr"],
+                "n_specs": [116, 268],
+                "median_raw": [2.774, 0.399],
+                "p5_raw": [2.331, 0.065],
+                "p95_raw": [3.940, 1.508],
+                "median_beta": [0.813, 0.036],
+                "p5_beta": [0.682, 0.006],
+                "p95_beta": [1.156, 0.131],
+                "same_sign_share": [1.0, 0.955],
+                "relative_variation": [0.479, 0.088],
+                "crosses_zero": [False, False],
+                "undetermined": [False, False],
+                "undetermined_reason": ["", ""],
+                "verdict": ["符合理論", "理論未定方向"],
+            }
+        )
+        chart = module._panel_coefficient_chart(coefficients, "電功率", "kW")
+        # 全部畫在同一張圖，單位寫在數值標籤裡，含斜線的單位加括號。
+        self.assertEqual(type(chart).__name__, "LayerChart")
+        self.assertEqual(type(chart).__name__, "LayerChart")
+        labels = dict(zip(chart.data["variable"], chart.data["value_text"]))
+        self.assertEqual(labels["cwrt"], "+2.774 kW/°C")
+        self.assertEqual(labels["flow"], "+0.399 kW/(m³/Hr)")
 
         paths = pd.DataFrame(
             {
@@ -391,6 +647,35 @@ class DashboardTests(unittest.TestCase):
         )
         trend = module._panel_trend_chart(paths)
         self.assertEqual(trend.mark.type, "line")
+
+    def test_model_validation_charts_build_for_multiple_segments(self) -> None:
+        """圖表要能實際產生 spec；疊層＋facet 只在渲染時才會失敗。"""
+        module = importlib.import_module("dashboard.app")
+        cfg = module.load_config(module.CONFIG_PATH)
+        splits = pd.DataFrame(
+            {
+                "machine": ["CH4", "CH4", "CH5"],
+                "segment": ["S1", "S2", "single"],
+                "extrapolation_share": [0.62, 0.06, 0.01],
+                "train_rows": [2232, 2568, 532],
+                "test_rows": [336, 336, 178],
+            }
+        )
+        module._model_extrapolation_chart(splits, cfg).to_dict()
+
+        metrics = pd.DataFrame(
+            {
+                "machine": ["CH4", "CH4", "CH4", "CH4"],
+                "segment": ["S1", "S1", "S2", "S2"],
+                "model": ["MLR", "XGBoost", "MLR", "XGBoost"],
+                "split": ["test", "test", "test", "test"],
+                "n": [336, 336, 336, 336],
+                "mae": [1.0, 1.2, 0.9, 0.8],
+                "rmse": [1.3, 1.6, 1.1, 1.0],
+                "r_squared": [0.9, 0.85, 0.92, 0.93],
+            }
+        )
+        module._model_metric_chart(metrics).to_dict()
 
 if __name__ == "__main__":
     unittest.main()

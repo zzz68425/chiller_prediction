@@ -11,6 +11,9 @@ outputs/**/*.parquet
 
 # 分析過程的暫存腳本與草稿；不是專案程式，可隨時刪除。
 tmp/
+.tmp/
+.tmp-tests/
+.codex-temp/
 
 # Python
 __pycache__/

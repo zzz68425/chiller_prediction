@@ -6,3 +6,8 @@ __pycache__/
 **/raw/
 **/data/
 **/artifacts/
+
+# Codex／本機檢視流程產生的暫存目錄
+.codex-review/
+.tmp/
+review_problem3_*/
